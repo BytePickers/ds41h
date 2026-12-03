@@ -193,6 +193,199 @@ FprFn F_select = nullptr;       // idx2f_topk.select_blocks (layer 20's candidat
 FprFn F_dense8 = nullptr;       // idx2f_fcand8.logits_dense (idx2f.LOGITS "f8")
 FprFn F_dense_c = nullptr;      // idx2f_cand.logits_dense (idx2f.LOGITS "cand")
 FprFn F_pf4 = nullptr;          // idx2f_pf4.logits_prefill (IDX2F_PF)
+
+// ---- R6e: C++ PF_ACT8_DENSE inside piece_attn_a / attn_b_ins / attn_b_att ----
+// Lock-free per-(rank, layer) folded FP8 weights + preallocated per-rank scratch + single process-wide
+// DeepGEMM mutex (also shared with agrs_pmws_c pm_rs_lt.cpp via attn_dg_lock_ptrs).
+enum { kPfa8Qkv = 0, kPfa8Qb = 1, kPfa8Woa = 2, kPfa8Wob = 3 };
+struct PfAct8Layer {
+  at::Tensor qkv_w, qkv_ws;
+  int64_t qkv_kp = 0;
+  bool has_qkv = false;
+  at::Tensor qb_w, qb_ws;
+  int64_t qb_kp = 0;
+  bool has_qb = false;
+  at::Tensor woa_w, woa_ws;
+  bool has_woa = false;
+  at::Tensor wob_w, wob_ws;
+  int64_t wob_kp = 0;
+  bool has_wob = false;
+};
+struct PfAct8Rank {
+  at::Tensor xq, xs, oq, osc;
+  uint8_t* xq_ptr = nullptr;
+  float* xs_ptr = nullptr;
+  uint8_t* oq_ptr = nullptr;
+  float* osc_ptr = nullptr;
+  int64_t max_rows = 0;
+  bool ready = false;
+};
+PfAct8Layer g_pfa8[AW_][64];
+PfAct8Rank g_pfa8_r[AW_];
+bool g_pfa8_on = false;
+int64_t g_pfa8_min_m = 256;
+int32_t g_pfa8_ue8m0 = 1;
+bool g_pfa8_woa_all = false;
+int64_t g_pfa8_woa_fixed[16] = {};
+int g_pfa8_woa_nfixed = 0;
+std::atomic<uint64_t> g_pfa8_hits[4];
+
+std::mutex g_pfa8_dg_mu;
+bool g_pfa8_dg_ready = false;
+c10::OperatorHandle* g_pfa8_dg_gemm = nullptr;
+c10::OperatorHandle* g_pfa8_dg_einsum = nullptr;
+c10::OperatorHandle* g_pfa8_dg_set_sms = nullptr;
+c10::OperatorHandle* g_pfa8_dg_get_sms = nullptr;
+int g_pfa8_base_sms[32] = {};
+
+void pfa8_dg_lock() { g_pfa8_dg_mu.lock(); }
+void pfa8_dg_unlock() { g_pfa8_dg_mu.unlock(); }
+
+void pa_dg_init_ops() {
+  std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+  if (g_pfa8_dg_ready) return;
+  auto& D = c10::Dispatcher::singleton();
+  g_pfa8_dg_gemm = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::fp8_fp4_gemm_nt", ""));
+  g_pfa8_dg_einsum = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::fp8_einsum", ""));
+  g_pfa8_dg_set_sms = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::set_num_sms", ""));
+  g_pfa8_dg_get_sms = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::get_num_sms", ""));
+  int ndev = 0;
+  cudaGetDeviceCount(&ndev);
+  for (int d = 0; d < ndev && d < 32; ++d) {
+    int sms = 132;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d);
+    g_pfa8_base_sms[d] = sms;
+  }
+  g_pfa8_dg_ready = true;
+}
+
+bool pfa8_woa_m_ok(int64_t m) {
+  if (g_pfa8_woa_all) return true;
+  for (int i = 0; i < g_pfa8_woa_nfixed; ++i)
+    if (g_pfa8_woa_fixed[i] == m) return true;
+  return false;
+}
+
+bool pfa8_applies(int rank, int layer, int which, int64_t R, int64_t* lo_out, int64_t* hi_out) {
+  if (!g_pfa8_on || !g_pfa8_dg_ready || rank < 0 || rank >= AW_ || layer < 0 || layer >= 64) return false;
+  if (!g_pfa8_r[rank].ready) return false;
+  const FprAttnPfStep& ps = g_pf_step[rank];
+  if (!ps.valid) return false;
+  const int64_t lo = ps.row_lo, hi = ps.row_hi;
+  if (lo < 0 || hi <= lo || hi > R) return false;
+  const int64_t n = hi - lo;
+  if (n < g_pfa8_min_m || n > g_pfa8_r[rank].max_rows) return false;
+  const PfAct8Layer& L = g_pfa8[rank][layer];
+  if (which == kPfa8Qkv) {
+    if (!L.has_qkv || F_actq == nullptr) return false;
+  } else if (which == kPfa8Qb) {
+    if (!L.has_qb || F_actq == nullptr) return false;
+  } else if (which == kPfa8Woa) {
+    if (!L.has_woa || F_ropeq == nullptr || !pfa8_woa_m_ok(n)) return false;
+  } else if (which == kPfa8Wob) {
+    if (!L.has_wob || F_actq == nullptr) return false;
+  } else {
+    return false;
+  }
+  *lo_out = lo;
+  *hi_out = hi;
+  return true;
+}
+
+int pa_act8_mm(int rank, int dev, cudaStream_t stream, const void* x_ptr, int64_t x_ld, int64_t m, int64_t k,
+               int64_t kp, const at::Tensor& w, const at::Tensor& ws, void* y_ptr, int64_t y_n, int64_t y_ld) {
+  const PfAct8Rank& rk = g_pfa8_r[rank];
+  const int64_t ma = (m + 3) / 4 * 4;
+  FprFp8LinearActQuant128Args aq{};
+  aq.call = {stream, dev, rank};
+  aq.x = x_ptr;
+  aq.ldx = x_ld;
+  aq.m = m;
+  aq.k = k;
+  aq.kp = kp;
+  aq.ue8m0 = g_pfa8_ue8m0;
+  aq.q = rk.xq_ptr;
+  aq.scales = rk.xs_ptr;
+  int rc = thr_rc(F_actq(&aq), "pfa8 act_quant_128");
+  if (rc != FPR_OK) return rc;
+  const auto f8 = at::TensorOptions().dtype(at::kFloat8_e4m3fn).device(at::Device(at::kCUDA, dev));
+  const auto f32 = at::TensorOptions().dtype(at::kFloat).device(at::Device(at::kCUDA, dev));
+  at::Tensor xq = blob(rk.xq_ptr, {m, kp}, f8);
+  at::Tensor xs = blob(rk.xs_ptr, {m, kp / 128}, {1, ma}, f32);
+  at::Tensor y = bf16_2d(y_ptr, m, y_n, y_ld, dev);
+  std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+  const c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(stream, static_cast<c10::DeviceIndex>(dev)));
+  const int64_t target_sms = std::max<int64_t>(1, int64_t(g_pfa8_base_sms[dev]) - 2 * int64_t(dev));
+  torch::jit::Stack st;
+  g_pfa8_dg_get_sms->callBoxed(&st);
+  const int64_t old_sms = st.back().toInt();
+  st.clear();
+  st.emplace_back(target_sms);
+  g_pfa8_dg_set_sms->callBoxed(&st);
+  try {
+    st = {xq, xs, w, ws, y, c10::IValue(), c10::IValue(), c10::IValue(), c10::IValue(),
+          std::string("nk"), true, c10::IValue()};
+    g_pfa8_dg_gemm->callBoxed(&st);
+  } catch (...) {
+    st.clear();
+    st.emplace_back(old_sms);
+    g_pfa8_dg_set_sms->callBoxed(&st);
+    throw;
+  }
+  st.clear();
+  st.emplace_back(old_sms);
+  g_pfa8_dg_set_sms->callBoxed(&st);
+  return FPR_OK;
+}
+
+int pa_act8_woa(int rank, int dev, cudaStream_t stream, const void* o_ptr, const int64_t* pos_ptr,
+                const float* cs_ptr, int64_t m, const at::Tensor& w, const at::Tensor& ws, void* z_ptr, int64_t z_ld) {
+  const PfAct8Rank& rk = g_pfa8_r[rank];
+  const int64_t ta = (m + 3) / 4 * 4;
+  FprRopeq64InvRopeFp8QuantArgs rq{};
+  rq.call = {stream, dev, rank};
+  rq.o = o_ptr;
+  rq.o_stride_t = 64 * 512;
+  rq.o_stride_h = 512;
+  rq.positions = pos_ptr;
+  rq.cos_sin = cs_ptr;
+  rq.cs_stride = 64;
+  rq.t = m;
+  rq.n_groups = 8;
+  rq.out = rk.oq_ptr;
+  rq.scales = rk.osc_ptr;
+  int rc = thr_rc(F_ropeq(&rq), "pfa8 ropeq64");
+  if (rc != FPR_OK) return rc;
+  const auto f8 = at::TensorOptions().dtype(at::kFloat8_e4m3fn).device(at::Device(at::kCUDA, dev));
+  const auto f32 = at::TensorOptions().dtype(at::kFloat).device(at::Device(at::kCUDA, dev));
+  const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::Device(at::kCUDA, dev));
+  at::Tensor oq = blob(rk.oq_ptr, {m, 8, 4096}, {4096, m * 4096, 1}, f8);
+  at::Tensor osc = blob(rk.osc_ptr, {m, 8, 32}, {1, 32 * ta, ta}, f32);
+  at::Tensor z3 = blob(z_ptr, {m, 8, 1024}, {z_ld, 1024, 1}, bf);
+  std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+  const c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(stream, static_cast<c10::DeviceIndex>(dev)));
+  const int64_t target_sms = std::max<int64_t>(1, int64_t(g_pfa8_base_sms[dev]) - 2 * int64_t(dev));
+  torch::jit::Stack st;
+  g_pfa8_dg_get_sms->callBoxed(&st);
+  const int64_t old_sms = st.back().toInt();
+  st.clear();
+  st.emplace_back(target_sms);
+  g_pfa8_dg_set_sms->callBoxed(&st);
+  try {
+    st = {std::string("bhr,hdr->bhd"), oq, osc, w, ws, z3, c10::IValue(),
+          std::vector<int64_t>{1, 128, 128}, c10::IValue()};
+    g_pfa8_dg_einsum->callBoxed(&st);
+  } catch (...) {
+    st.clear();
+    st.emplace_back(old_sms);
+    g_pfa8_dg_set_sms->callBoxed(&st);
+    throw;
+  }
+  st.clear();
+  st.emplace_back(old_sms);
+  g_pfa8_dg_set_sms->callBoxed(&st);
+  return FPR_OK;
+}
 }  // namespace
 
 // attn.attn_a, mixed branch: torch.mm(a_rows, W["wqkv_a"].t(), out=ws["qakv"]); kd.norm_rope2(...)
@@ -200,11 +393,36 @@ extern "C" int piece_attn_a(const FprPieceAttnA* p, const FprStepParams* sp, int
   (void)sp;
   if (p == nullptr || p->version != FPR_PIECE_ATTN_VERSION || p->layer != layer || F_norm_rope2 == nullptr) return FPR_E_ARG;
   try {
-    const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
-    at::Tensor a = bf16_2d(p->a_rows, p->R, p->k, p->a_ld, p->device);
-    at::Tensor w = bf16_2d(p->wqkv, p->n, p->k, p->k, p->device);
-    at::Tensor y = bf16_2d(p->qakv, p->R, p->n, p->n, p->device);
-    fpr_lt::mm(y, a, w);
+    int64_t lo = 0, hi = 0;
+    if ((p->a_ld % 8 == 0) && pfa8_applies(p->rank, p->layer, kPfa8Qkv, p->R, &lo, &hi)) {
+      const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+      const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
+      auto* a_u16 = static_cast<uint16_t*>(p->a_rows);
+      auto* y_u16 = static_cast<uint16_t*>(p->qakv);
+      if (lo > 0 || hi < p->R) {
+        at::Tensor w = bf16_2d(p->wqkv, p->n, p->k, p->k, p->device);
+        if (lo > 0) {
+          at::Tensor ylo = bf16_2d(y_u16, lo, p->n, p->n, p->device);
+          fpr_lt::mm(ylo, bf16_2d(a_u16, lo, p->k, p->a_ld, p->device), w);
+        }
+        if (hi < p->R) {
+          at::Tensor yhi = bf16_2d(y_u16 + hi * p->n, p->R - hi, p->n, p->n, p->device);
+          fpr_lt::mm(yhi, bf16_2d(a_u16 + hi * p->a_ld, p->R - hi, p->k, p->a_ld, p->device), w);
+        }
+      }
+      int rc = pa_act8_mm(p->rank, p->device, p->main, a_u16 + lo * p->a_ld, p->a_ld, hi - lo, p->k, L.qkv_kp,
+                          L.qkv_w, L.qkv_ws, y_u16 + lo * p->n, p->n, p->n);
+      if (rc != FPR_OK) return rc;
+      if (g_pfa8_hits[kPfa8Qkv].fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "pieces_attn: R6e C++ PF_ACT8_DENSE active (first qkv rank %d layer %d rows [%lld,%lld)/%lld)\n",
+                     p->rank, p->layer, (long long)lo, (long long)hi, (long long)p->R);
+    } else {
+      const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+      at::Tensor a = bf16_2d(p->a_rows, p->R, p->k, p->a_ld, p->device);
+      at::Tensor w = bf16_2d(p->wqkv, p->n, p->k, p->k, p->device);
+      at::Tensor y = bf16_2d(p->qakv, p->R, p->n, p->n, p->device);
+      fpr_lt::mm(y, a, w);
+    }
   } catch (const std::exception&) {
     if (pieces_throw()) throw;   // FPR_PIECES_THROW=1: the driver / pybind report e.what()
     return FPR_E_CUDA;
@@ -378,6 +596,64 @@ static int attn_b_check(const FprPieceAttnB* p, int layer) {
 // attn.attn_b_insert: q_b + RoPE(q) + the rows' window-KV insert
 static int attn_b_ins(const FprPieceAttnB* p) {
   int rc;
+  int64_t lo = 0, hi = 0;
+  if (p->pf && (p->qb.x_ld % 8 == 0) && p->qb.ldy == 32768 &&
+      pfa8_applies(p->rank, p->layer, kPfa8Qb, p->R, &lo, &hi) &&
+      (p->qdq || (lo == 0 && hi == p->R && F_rope_q_insert != nullptr))) {
+    const int64_t q_n = p->qdq ? p->q_n : p->qb.y_cols;
+    const int64_t q_k = p->qdq ? p->q_k : p->qb.kx;
+    const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
+    const auto* x_u16 = static_cast<const uint16_t*>(p->qb.x);
+    auto* y_u16 = static_cast<uint16_t*>(p->qb.y);
+    if (lo > 0 || hi < p->R) {
+      if ((rc = dq_launch(p->dq_q, p->main)) != FPR_OK) return rc;
+      try {
+        const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+        at::Tensor w = bf16_2d(p->slot_q, p->q_n, p->q_k, p->q_k, p->device);
+        if (lo > 0) {
+          at::Tensor ylo = bf16_2d(y_u16, lo, p->q_n, p->qb.ldy, p->device);
+          fpr_lt::mm(ylo, bf16_2d(const_cast<uint16_t*>(x_u16), lo, p->qb.kx, p->qb.x_ld, p->device), w);
+        }
+        if (hi < p->R) {
+          at::Tensor yhi = bf16_2d(y_u16 + hi * p->qb.ldy, p->R - hi, p->q_n, p->qb.ldy, p->device);
+          fpr_lt::mm(yhi, bf16_2d(const_cast<uint16_t*>(x_u16 + hi * p->qb.x_ld), p->R - hi, p->qb.kx, p->qb.x_ld, p->device), w);
+        }
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
+    }
+    try {
+      if ((rc = pa_act8_mm(p->rank, p->device, p->main, x_u16 + lo * p->qb.x_ld, p->qb.x_ld, hi - lo, q_k, L.qb_kp,
+                           L.qb_w, L.qb_ws, y_u16 + lo * p->qb.ldy, q_n, p->qb.ldy)) != FPR_OK)
+        return rc;
+    } catch (const std::exception&) {
+      if (pieces_throw()) throw;
+      return FPR_E_CUDA;
+    }
+    if (g_pfa8_hits[kPfa8Qb].fetch_add(1, std::memory_order_relaxed) == 0)
+      std::fprintf(stderr, "pieces_attn: R6e C++ PF_ACT8_DENSE first q_b rank %d layer %d rows [%lld,%lld)/%lld\n",
+                   p->rank, p->layer, (long long)lo, (long long)hi, (long long)p->R);
+    FprAttnDenseRopeQInsertArgs ri{};
+    if (p->qdq) {
+      ri = p->rqi;
+      ri.call.stream = p->main;
+    } else {
+      ri.call = {p->main, p->device, p->rank};
+      ri.q = p->qb.y;
+      ri.kv = p->qb.kv;
+      ri.pos = p->qb.pos;
+      ri.cos_sin = p->qb.cs;
+      ri.slot_mapping = p->qb.slot;
+      ri.cache = p->qb.cache;
+      ri.page_stride = p->qb.page_stride;
+      ri.shift = p->qb.shift;
+      ri.t = p->R;
+      ri.nh = 64;
+      ri.do_insert = p->qb.kv != nullptr ? 1 : 0;
+    }
+    return thr_rc(F_rope_q_insert(&ri), "attn_b pfa8 rope_q_insert");
+  }
   if (p->qdq) {   // ENG_QB_DQ: attn_b_insert's QB_DQ branch on the exact bf16 in the q slot
     if ((rc = dq_launch(p->dq_q, p->main)) != FPR_OK) return rc;
     try {
@@ -405,48 +681,163 @@ static int attn_b_att(const FprPieceAttnB* p, bool pf = false) {
   int rc;
   if ((rc = attn_core(p)) != FPR_OK) return rc;
   if (p->wo == 2) {   // ENG_WO_W8A16_DQ: kd.inv_rope(o), then _WoW8's exact-dequant route for wo_a / wo_b
-    FprAttnDenseInvRopeArgs ir = p->ir;
-    ir.call.stream = p->main;
-    if ((rc = thr_rc(F_inv_rope(&ir), "attn_b dq inv_rope")) != FPR_OK) return rc;
-    if (pf) {   // FPR_ATTN_DQ_PF: dq_a / dq_b ran on the side stream; the rank stream joins here
-      if ((rc = dq_pf_join(p)) != FPR_OK) return rc;
-    } else if ((rc = dq_launch(p->dq_a, p->main)) != FPR_OK) {
-      return rc;
-    }
     const int64_t R = p->R;
     const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::Device(at::kCUDA, p->device));
-    try {
-      const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
-      // = torch.bmm(o.view(R, 8, 4096).transpose(0, 1), w.view(8, 1024, 4096).transpose(1, 2),
-      //             out=z.view(R, 8, 1024).transpose(0, 1))
-      at::Tensor a = blob(p->wo_o, {8, R, 4096}, {4096, 32768, 1}, bf);
-      at::Tensor wn = blob(p->slot_a, {8, 1024, 4096}, {1024 * 4096, 4096, 1}, bf);   // (= wa transposed: w[b] [1024, 4096])
-      at::Tensor zt = blob(p->wo_z, {8, R, 1024}, {1024, p->z_ld, 1}, bf);
-      fpr_lt::mm(zt, a, wn);                       // zt[b] = a[b] @ wn[b]^T = at::bmm_out(zt, a, wa)
-    } catch (const std::exception&) {
-      if (pieces_throw()) throw;
-      return FPR_E_CUDA;
+    int64_t lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
+    const bool use_woa = p->pf && p->z_ld == 8192 && pfa8_applies(p->rank, p->layer, kPfa8Woa, R, &lo_a, &hi_a);
+    const bool use_wob = p->pf && (p->z_ld % 8 == 0) && p->y_ld == 5120 &&
+                         pfa8_applies(p->rank, p->layer, kPfa8Wob, R, &lo_b, &hi_b);
+    const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
+    if (use_woa) {
+      auto* o_u16 = static_cast<uint16_t*>(p->wo_o);
+      auto* z_u16 = static_cast<uint16_t*>(p->wo_z);
+      if (lo_a > 0) {
+        FprAttnDenseInvRopeArgs ir = p->ir;
+        ir.call.stream = p->main;
+        ir.t = lo_a;
+        if ((rc = thr_rc(F_inv_rope(&ir), "attn_b pfa8 inv_rope lo")) != FPR_OK) return rc;
+      }
+      if (hi_a < R) {
+        FprAttnDenseInvRopeArgs ir = p->ir;
+        ir.call.stream = p->main;
+        ir.o = static_cast<uint16_t*>(p->ir.o) + hi_a * 32768;
+        ir.pos = p->ir.pos + hi_a;
+        ir.t = R - hi_a;
+        if ((rc = thr_rc(F_inv_rope(&ir), "attn_b pfa8 inv_rope hi")) != FPR_OK) return rc;
+      }
+      if (lo_a > 0 || hi_a < R) {
+        if (pf) {
+          if ((rc = dq_pf_join(p)) != FPR_OK) return rc;
+        } else if ((rc = dq_launch(p->dq_a, p->main)) != FPR_OK) {
+          return rc;
+        }
+        try {
+          const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+          at::Tensor wn = blob(p->slot_a, {8, 1024, 4096}, {1024 * 4096, 4096, 1}, bf);
+          if (lo_a > 0) {
+            at::Tensor zlo = blob(z_u16, {8, lo_a, 1024}, {1024, p->z_ld, 1}, bf);
+            fpr_lt::mm(zlo, blob(o_u16, {8, lo_a, 4096}, {4096, 32768, 1}, bf), wn);
+          }
+          if (hi_a < R) {
+            at::Tensor zhi = blob(z_u16 + hi_a * p->z_ld, {8, R - hi_a, 1024}, {1024, p->z_ld, 1}, bf);
+            fpr_lt::mm(zhi, blob(o_u16 + hi_a * 32768, {8, R - hi_a, 4096}, {4096, 32768, 1}, bf), wn);
+          }
+        } catch (const std::exception&) {
+          if (pieces_throw()) throw;
+          return FPR_E_CUDA;
+        }
+      }
+      try {
+        if ((rc = pa_act8_woa(p->rank, p->device, p->main, o_u16 + lo_a * 32768, p->ir.pos + lo_a, p->ir.cos_sin,
+                              hi_a - lo_a, L.woa_w, L.woa_ws, z_u16 + lo_a * p->z_ld, p->z_ld)) != FPR_OK)
+          return rc;
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
+      if (g_pfa8_hits[kPfa8Woa].fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "pieces_attn: R6e C++ PF_ACT8_DENSE first wo_a rank %d layer %d rows [%lld,%lld)/%lld\n",
+                     p->rank, p->layer, (long long)lo_a, (long long)hi_a, (long long)R);
+    } else {
+      FprAttnDenseInvRopeArgs ir = p->ir;
+      ir.call.stream = p->main;
+      if ((rc = thr_rc(F_inv_rope(&ir), "attn_b dq inv_rope")) != FPR_OK) return rc;
+      if (pf) {   // FPR_ATTN_DQ_PF: dq_a / dq_b ran on the side stream; the rank stream joins here
+        if ((rc = dq_pf_join(p)) != FPR_OK) return rc;
+      } else if ((rc = dq_launch(p->dq_a, p->main)) != FPR_OK) {
+        return rc;
+      }
+      try {
+        const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+        at::Tensor a = blob(p->wo_o, {8, R, 4096}, {4096, 32768, 1}, bf);
+        at::Tensor wn = blob(p->slot_a, {8, 1024, 4096}, {1024 * 4096, 4096, 1}, bf);
+        at::Tensor zt = blob(p->wo_z, {8, R, 1024}, {1024, p->z_ld, 1}, bf);
+        fpr_lt::mm(zt, a, wn);
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
     }
-    if (!pf && (rc = dq_launch(p->dq_b, p->main)) != FPR_OK) return rc;
-    try {
-      const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
-      at::Tensor z = bf16_2d(p->wo_z, R, p->b_k, p->z_ld, p->device);          // = torch.mm(z, w.t(), out=y)
-      at::Tensor wb = bf16_2d(p->slot_b, p->b_n, p->b_k, p->b_k, p->device);
-      at::Tensor y = bf16_2d(p->wo_y, R, p->b_n, p->y_ld, p->device);
-      fpr_lt::mm(y, z, wb);
-    } catch (const std::exception&) {
-      if (pieces_throw()) throw;
-      return FPR_E_CUDA;
+    if (use_wob) {
+      auto* z_u16 = static_cast<uint16_t*>(p->wo_z);
+      auto* y_u16 = static_cast<uint16_t*>(p->wo_y);
+      if (lo_b > 0 || hi_b < R) {
+        if (!pf && (rc = dq_launch(p->dq_b, p->main)) != FPR_OK) return rc;
+        try {
+          const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+          at::Tensor wb = bf16_2d(p->slot_b, p->b_n, p->b_k, p->b_k, p->device);
+          if (lo_b > 0) {
+            at::Tensor ylo = bf16_2d(y_u16, lo_b, p->b_n, p->y_ld, p->device);
+            fpr_lt::mm(ylo, bf16_2d(z_u16, lo_b, p->b_k, p->z_ld, p->device), wb);
+          }
+          if (hi_b < R) {
+            at::Tensor yhi = bf16_2d(y_u16 + hi_b * p->y_ld, R - hi_b, p->b_n, p->y_ld, p->device);
+            fpr_lt::mm(yhi, bf16_2d(z_u16 + hi_b * p->z_ld, R - hi_b, p->b_k, p->z_ld, p->device), wb);
+          }
+        } catch (const std::exception&) {
+          if (pieces_throw()) throw;
+          return FPR_E_CUDA;
+        }
+      }
+      try {
+        if ((rc = pa_act8_mm(p->rank, p->device, p->main, z_u16 + lo_b * p->z_ld, p->z_ld, hi_b - lo_b, p->b_k,
+                             L.wob_kp, L.wob_w, L.wob_ws, y_u16 + lo_b * p->y_ld, p->b_n, p->y_ld)) != FPR_OK)
+          return rc;
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
+      if (g_pfa8_hits[kPfa8Wob].fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "pieces_attn: R6e C++ PF_ACT8_DENSE first wo_b rank %d layer %d rows [%lld,%lld)/%lld\n",
+                     p->rank, p->layer, (long long)lo_b, (long long)hi_b, (long long)R);
+    } else {
+      if (!pf && (rc = dq_launch(p->dq_b, p->main)) != FPR_OK) return rc;
+      try {
+        const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)p->device));
+        at::Tensor z = bf16_2d(p->wo_z, R, p->b_k, p->z_ld, p->device);
+        at::Tensor wb = bf16_2d(p->slot_b, p->b_n, p->b_k, p->b_k, p->device);
+        at::Tensor y = bf16_2d(p->wo_y, R, p->b_n, p->y_ld, p->device);
+        fpr_lt::mm(y, z, wb);
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
     }
     return FPR_OK;
   }
   if (p->wo == 1) {   // ENG_WO_W8A16: kd.inv_rope(o), then _WoW8's w8a16 wo_a / wo_b
-    FprAttnDenseInvRopeArgs ir = p->ir;
-    ir.call.stream = p->main;
-    if ((rc = thr_rc(F_inv_rope(&ir), "attn_b wo8 inv_rope")) != FPR_OK) return rc;
-    FprW8a16GemmArgs wa = p->woa8;
-    wa.call.stream = p->main;
-    if ((rc = thr_rc(F_w8gemm(&wa), "attn_b wo8 wo_a w8a16")) != FPR_OK) return rc;
+    int64_t lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
+    const bool use_woa = p->pf && p->woa8.ldy == 8192 && pfa8_applies(p->rank, p->layer, kPfa8Woa, p->R, &lo_a, &hi_a) &&
+                         lo_a == 0 && hi_a == p->R;
+    const bool use_wob = p->pf && (p->wob8.x_ld % 8 == 0) && p->wob8.ldy == 5120 &&
+                         pfa8_applies(p->rank, p->layer, kPfa8Wob, p->R, &lo_b, &hi_b) && lo_b == 0 && hi_b == p->R;
+    const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
+    if (use_woa) {
+      try {
+        if ((rc = pa_act8_woa(p->rank, p->device, p->main, p->ir.o, p->ir.pos, p->ir.cos_sin, p->R, L.woa_w, L.woa_ws,
+                              p->woa8.y, p->woa8.ldy)) != FPR_OK)
+          return rc;
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
+    } else {
+      FprAttnDenseInvRopeArgs ir = p->ir;
+      ir.call.stream = p->main;
+      if ((rc = thr_rc(F_inv_rope(&ir), "attn_b wo8 inv_rope")) != FPR_OK) return rc;
+      FprW8a16GemmArgs wa = p->woa8;
+      wa.call.stream = p->main;
+      if ((rc = thr_rc(F_w8gemm(&wa), "attn_b wo8 wo_a w8a16")) != FPR_OK) return rc;
+    }
+    if (use_wob) {
+      try {
+        return pa_act8_mm(p->rank, p->device, p->main, p->wob8.x, p->wob8.x_ld, p->R, p->wob8.kx, L.wob_kp, L.wob_w,
+                          L.wob_ws, p->wob8.y, p->wob8.y_cols, p->wob8.ldy);
+      } catch (const std::exception&) {
+        if (pieces_throw()) throw;
+        return FPR_E_CUDA;
+      }
+    }
     FprW8a16GemmArgs wb = p->wob8;
     wb.call.stream = p->main;
     return thr_rc(F_w8gemm(&wb), "attn_b wo8 wo_b w8a16");
@@ -469,7 +860,7 @@ extern "C" int piece_attn_b(const FprPieceAttnB* p, const FprStepParams* sp, int
   (void)sp;
   int rc = attn_b_check(p, layer);
   if (rc != FPR_OK) return rc;
-  const bool pf = dq_pf_usable(p);       // FPR_ATTN_DQ_PF=1
+  const bool pf = dq_pf_usable(p) && !(g_pfa8_on && p->pf && p->rank >= 0 && p->rank < AW_ && g_pf_step[p->rank].valid);       // FPR_ATTN_DQ_PF=1
   if (pf && (rc = dq_pf_fork(p)) != FPR_OK) {
     dq_pf_join(p);                       // (a partial fork: never leave side-stream slot writes pending)
     return rc;
@@ -1378,6 +1769,125 @@ extern "C" __attribute__((visibility("default"))) int fpr_attn_reset_plans(int r
   return FPR_OK;
 }
 
+namespace {
+bool attn_pfa8_ready() {
+  return F_actq != nullptr && F_ropeq != nullptr && F_inv_rope != nullptr && F_rope_q_insert != nullptr;
+}
+
+void attn_init_pfa8(int rank, int device, int64_t max_rows, int32_t min_m, int32_t ue8m0, bool woa_all,
+                    std::vector<int64_t> woa_fixed, at::Tensor xq, at::Tensor xs, at::Tensor oq, at::Tensor osc) {
+  TORCH_CHECK(rank >= 0 && rank < AW_ && max_rows > 0, "pieces_attn: pfa8 rank / max_rows");
+  TORCH_CHECK(xq.is_cuda() && xq.is_contiguous() && xq.dtype() == at::kByte && xq.numel() >= max_rows * 8192,
+              "pieces_attn: pfa8 xq scratch");
+  const int64_t ma = (max_rows + 3) / 4 * 4;
+  TORCH_CHECK(xs.is_cuda() && xs.is_contiguous() && xs.dtype() == at::kFloat && xs.numel() >= 64 * ma,
+              "pieces_attn: pfa8 xs scratch");
+  TORCH_CHECK(oq.is_cuda() && oq.is_contiguous() && oq.dtype() == at::kByte && oq.numel() >= 8 * max_rows * 4096,
+              "pieces_attn: pfa8 oq scratch");
+  TORCH_CHECK(osc.is_cuda() && osc.is_contiguous() && osc.dtype() == at::kFloat && osc.numel() >= 8 * 32 * ma,
+              "pieces_attn: pfa8 osc scratch");
+  pa_dg_init_ops();
+  PfAct8Rank& rk = g_pfa8_r[rank];
+  rk.xq = xq;
+  rk.xs = xs;
+  rk.oq = oq;
+  rk.osc = osc;
+  rk.xq_ptr = xq.data_ptr<uint8_t>();
+  rk.xs_ptr = xs.data_ptr<float>();
+  rk.oq_ptr = oq.data_ptr<uint8_t>();
+  rk.osc_ptr = osc.data_ptr<float>();
+  rk.max_rows = max_rows;
+  rk.ready = true;
+  g_pfa8_min_m = std::max<int64_t>(1, min_m);
+  g_pfa8_ue8m0 = ue8m0 ? 1 : 0;
+  g_pfa8_woa_all = woa_all;
+  g_pfa8_woa_nfixed = std::min<int>(16, (int)woa_fixed.size());
+  for (int i = 0; i < g_pfa8_woa_nfixed; ++i) g_pfa8_woa_fixed[i] = woa_fixed[i];
+  (void)device;
+}
+
+void attn_register_pfa8(int rank, int layer, c10::optional<at::Tensor> qkv_w, c10::optional<at::Tensor> qkv_ws,
+                        int64_t qkv_kp, c10::optional<at::Tensor> qb_w, c10::optional<at::Tensor> qb_ws, int64_t qb_kp,
+                        c10::optional<at::Tensor> woa_w, c10::optional<at::Tensor> woa_ws,
+                        c10::optional<at::Tensor> wob_w, c10::optional<at::Tensor> wob_ws, int64_t wob_kp) {
+  TORCH_CHECK(rank >= 0 && rank < AW_ && layer >= 0 && layer < 64, "pieces_attn: pfa8 rank / layer");
+  PfAct8Layer& L = g_pfa8[rank][layer];
+  if (qkv_w.has_value() && qkv_ws.has_value()) {
+    L.qkv_w = *qkv_w; L.qkv_ws = *qkv_ws; L.qkv_kp = qkv_kp; L.has_qkv = true;
+  }
+  if (qb_w.has_value() && qb_ws.has_value()) {
+    L.qb_w = *qb_w; L.qb_ws = *qb_ws; L.qb_kp = qb_kp; L.has_qb = true;
+  }
+  if (woa_w.has_value() && woa_ws.has_value()) {
+    L.woa_w = *woa_w; L.woa_ws = *woa_ws; L.has_woa = true;
+  }
+  if (wob_w.has_value() && wob_ws.has_value()) {
+    L.wob_w = *wob_w; L.wob_ws = *wob_ws; L.wob_kp = wob_kp; L.has_wob = true;
+  }
+}
+
+void attn_enable_pfa8(bool on) { g_pfa8_on = on; }
+
+void attn_warm_pfa8(int rank, int device, int layer, std::vector<int64_t> ms_gemm, std::vector<int64_t> ms_woa,
+                    at::Tensor cos_sin) {
+  TORCH_CHECK(rank >= 0 && rank < AW_ && layer >= 0 && layer < 64 && g_pfa8_r[rank].ready,
+              "pieces_attn: pfa8 warm not initialized");
+  const PfAct8Layer& L = g_pfa8[rank][layer];
+  const c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(device));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device)).stream();
+  const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::Device(at::kCUDA, device));
+  const auto i64 = at::TensorOptions().dtype(at::kLong).device(at::Device(at::kCUDA, device));
+  int64_t max_m = 0;
+  for (int64_t m : ms_gemm) max_m = std::max(max_m, m);
+  for (int64_t m : ms_woa) max_m = std::max(max_m, m);
+  if (max_m <= 0) return;
+  TORCH_CHECK(max_m <= g_pfa8_r[rank].max_rows, "pieces_attn: pfa8 warm max_m > max_rows");
+  if (!ms_gemm.empty()) {
+    at::Tensor xbuf = at::zeros({max_m, 8192}, bf);
+    at::Tensor ybuf = at::empty({max_m, 32768}, bf);
+    for (int64_t m : ms_gemm) {
+      if (L.has_qkv) {
+        int rc = pa_act8_mm(rank, device, stream, xbuf.data_ptr(), 5120, m, 5120, L.qkv_kp, L.qkv_w, L.qkv_ws,
+                            ybuf.data_ptr(), 1792, 1792);
+        TORCH_CHECK(rc == FPR_OK, "pieces_attn: pfa8 warm qkv M=", m, " rc=", rc);
+      }
+      if (L.has_qb) {
+        int rc = pa_act8_mm(rank, device, stream, xbuf.data_ptr(), 1280, m, 1280, L.qb_kp, L.qb_w, L.qb_ws,
+                            ybuf.data_ptr(), 32768, 32768);
+        TORCH_CHECK(rc == FPR_OK, "pieces_attn: pfa8 warm q_b M=", m, " rc=", rc);
+      }
+      if (L.has_wob) {
+        int rc = pa_act8_mm(rank, device, stream, xbuf.data_ptr(), 8192, m, 8192, L.wob_kp, L.wob_w, L.wob_ws,
+                            ybuf.data_ptr(), 5120, 5120);
+        TORCH_CHECK(rc == FPR_OK, "pieces_attn: pfa8 warm wo_b M=", m, " rc=", rc);
+      }
+    }
+  }
+  if (!ms_woa.empty() && L.has_woa) {
+    at::Tensor obuf = at::zeros({max_m, 64, 512}, bf);
+    at::Tensor pbuf = at::zeros({max_m}, i64);
+    at::Tensor zbuf = at::empty({max_m, 8, 1024}, bf);
+    for (int64_t m : ms_woa) {
+      int rc = pa_act8_woa(rank, device, stream, obuf.data_ptr(), pbuf.data_ptr<int64_t>(), cos_sin.data_ptr<float>(),
+                           m, L.woa_w, L.woa_ws, zbuf.data_ptr(), 8192);
+      TORCH_CHECK(rc == FPR_OK, "pieces_attn: pfa8 warm wo_a M=", m, " rc=", rc);
+    }
+  }
+}
+
+std::pair<int64_t, int64_t> attn_dg_lock_ptrs() {
+  return {static_cast<int64_t>(reinterpret_cast<uintptr_t>(&pfa8_dg_lock)),
+          static_cast<int64_t>(reinterpret_cast<uintptr_t>(&pfa8_dg_unlock))};
+}
+
+std::vector<int64_t> attn_pfa8_stats() {
+  return {(int64_t)g_pfa8_hits[0].load(std::memory_order_relaxed),
+          (int64_t)g_pfa8_hits[1].load(std::memory_order_relaxed),
+          (int64_t)g_pfa8_hits[2].load(std::memory_order_relaxed),
+          (int64_t)g_pfa8_hits[3].load(std::memory_order_relaxed)};
+}
+}  // namespace
+
 void fpr_pieces_attn_register(pybind11::module_& m) {
   fpr_drv_register_piece("attn_a", &attn_a_c);   // stage 1d spans (handle_attn_a / handle_attn_b in mixed_cxx_attn.py)
   fpr_drv_register_piece("attn_b", &attn_b_c);
@@ -1431,4 +1941,11 @@ void fpr_pieces_attn_register(pybind11::module_& m) {
         py::arg("b"), py::arg("gen") = 0);
   m.def("attn_b", &attn_b, "pieces_attn: run the attn_b piece (rank, handle, layer) -> FPR status");
   m.def("attn_b_core", &attn_b_core, "pieces_attn (test): the attention core of an attn_b handle -> FPR status");
+  m.def("attn_pfa8_ready", &attn_pfa8_ready, "pieces_attn: R6e C++ PF_ACT8_DENSE tables resolved");
+  m.def("attn_init_pfa8", &attn_init_pfa8, "pieces_attn: R6e initialize per-rank PF_ACT8_DENSE scratch and config");
+  m.def("attn_register_pfa8", &attn_register_pfa8, "pieces_attn: R6e register folded FP8 weights for (rank, layer)");
+  m.def("attn_enable_pfa8", &attn_enable_pfa8, "pieces_attn: R6e enable/disable C++ PF_ACT8_DENSE");
+  m.def("attn_warm_pfa8", &attn_warm_pfa8, "pieces_attn: R6e pre-warm DeepGEMM FP8 kernels for PF_ACT8_DENSE");
+  m.def("attn_dg_lock_ptrs", &attn_dg_lock_ptrs, "pieces_attn: return (lock_fn, unlock_fn) pointers for process-wide DeepGEMM mutex");
+  m.def("attn_pfa8_stats", &attn_pfa8_stats, "pieces_attn: R6e [qkv, qb, woa, wob] hit counts");
 }

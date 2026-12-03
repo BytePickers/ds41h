@@ -264,6 +264,12 @@ class Engine : public IEngine2b, public IMixed2b {
   std::array<Handle*, 2> ev_owner_{};
   int64_t n_extract_ = 0;
   std::array<int64_t, NW> err_seen_{};
+  std::array<int32_t*, NW> rx_err_h_{};                                 // async pinned D2H buffer for rowexp rx_err
+  std::array<cudaEvent_t, NW> rx_err_ev_{};
+  std::array<int64_t, NW> rx_err_n_{};
+  bool rx_err_pending_ = false;
+  std::array<int64_t*, NW> st_draft_h_{};                               // pinned D2H staging for structured drafts [S_max, K1]
+  int64_t st_draft_rows_ = 0;
   bool ext_ready_ = false;
   std::string ext_fail_;   // (v3.40, jX) can_head's ext_init failure, latched (refusal "nd init failed")
   static constexpr size_t KEEP = 8;
@@ -273,6 +279,7 @@ class Engine : public IEngine2b, public IMixed2b {
   std::string mixed_off_;                                               // non-empty: native mixed steps unavailable (why)
   std::array<int64_t*, NW> mx_start_h_{};                               // starts D2H [S_max]
   std::array<int32_t*, NW> mx_acc_h_{}, mx_acc_d_{};                     // accepted counts [S_max] (D13.acc_h / rx.accepted)
+  std::array<cudaEvent_t, NW> mx_acc_ev_{};                              // event after mx_acc_h_ H2D (avoids post-advance device sync)
   std::array<std::array<int64_t*, 2>, NW> mx_idx_h_{};                  // H1 sample-row index staging [n_max], 2 sets
   std::array<int64_t*, NW> mx_idx_d_{};
   std::array<std::array<cudaEvent_t, 2>, NW> mx_idx_ev_{};
@@ -300,6 +307,7 @@ class Engine : public IEngine2b, public IMixed2b {
   std::array<std::array<int64_t*, 2>, NW> pch_{};
   std::array<std::array<cudaEvent_t, 2>, NW> pcev_{};
   std::array<int64_t*, NW> pcd_{};
+  std::array<cudaEvent_t, NW> pcpre_{};                                  // stream-ordered pre-sync event per touched rank
   std::array<cudaEvent_t, NW> pcdone_{};
   std::array<uint8_t, NW> pc_i_{};
   std::unordered_map<const FprEhSets*, uint8_t> h2d_i_;                // (v3.11) h2d's alternation index per sets

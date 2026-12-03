@@ -1780,7 +1780,8 @@ void router_top_pack(torch::Tensor logits, torch::Tensor bias, torch::Tensor ids
 static int router_top_pack3_core(const FprMoeRawRouterTopPack3Args* p) {   // C ABI "moe_raw.router_top_pack3"
   try {
     const int T = (int)p->T;
-    pdl2::launch(k_router_top, dim3((T + MSR_RT_W - 1) / MSR_RT_W), dim3(32 * MSR_RT_W), 0, p->c.stream,
+    const int w = (T <= 512) ? 1 : MSR_RT_W;   // R6b: 1 warp/CTA spreads <=512 rows across all 132 SMs (bit-identical)
+    pdl2::launch(k_router_top, dim3((T + w - 1) / w), dim3(32 * w), 0, p->c.stream,
                  const_cast<float*>(p->logits), const_cast<float*>(p->bias), T, (int*)p->ids, (float*)p->wts, p->route_scale,
                  (unsigned char*)p->row, 1 << 30, const_cast<int*>(p->ptok), (const unsigned char*)p->valid);
     return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;

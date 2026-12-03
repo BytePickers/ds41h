@@ -92,6 +92,8 @@ class Response : public std::enable_shared_from_this<Response> {
   // callback then sees disconnected()), so a writer parked on congested() always wakes up.
   void on_writable(std::function<void()> cb);
   bool congested() const;
+  // Post work onto the HTTP server's WorkerPool (falls back inline if connection is gone).
+  void post(std::function<void()> cb);
 
  private:
   friend class Conn;
@@ -119,6 +121,7 @@ struct ServerOptions {
   std::string host = "127.0.0.1";     // else bind host:port
   int port = 0;
   int workers = 0;                    // 0 -> min(16, max(4, hw/2))
+  int io_threads = 0;                 // 0 -> FE_IO_THREADS (default 4, clamped 1..16)
   double keep_alive_timeout_s = 5.0;  // uvicorn timeout_keep_alive
   double first_request_timeout_s = 300.0;  // idle connections that never sent a request
   size_t max_header_bytes = 4 << 20;  // h11_max_incomplete_event_size default
@@ -192,13 +195,26 @@ class Server {
   TlsStats tls_stats() const;
 
  private:
+  struct Reactor {
+    int id = 0;
+    int epfd = -1;
+    int evfd = -1;
+    std::thread thr;
+    mutable std::mutex conns_mu;
+    std::unordered_map<int, std::shared_ptr<Conn>> conns;
+    std::mutex post_mu;
+    std::vector<std::function<void()>> posted;
+    std::vector<std::weak_ptr<Conn>> flush_q;
+    std::vector<std::weak_ptr<Conn>> tls_kick;
+  };
   friend class Conn;
   friend class Response;
-  void io_loop();
+  void io_loop(Reactor& r);
   void do_accept();
   void tls_init();                                       // builds tls_ctx_ from opts_ (throws)
   void tls_handshake(const std::shared_ptr<Conn>& c);    // IO thread, state Handshake
-  void wake();
+  void wake(Reactor& r);
+  void post_reactor(Reactor& r, std::function<void()> fn);
   void schedule_flush(const std::shared_ptr<Conn>& c);
   void close_conn(const std::shared_ptr<Conn>& c, bool notify);
   void on_readable(const std::shared_ptr<Conn>& c);
@@ -213,23 +229,16 @@ class Server {
   ServerOptions opts_;
   Handler handler_;
   int listen_fd_ = -1;
-  int epfd_ = -1;
-  int evfd_ = -1;
   int bound_port_ = 0;
   std::atomic<bool> running_{false};
   std::atomic<bool> stopping_{false};
-  std::thread io_thread_;
+  std::vector<std::unique_ptr<Reactor>> reactors_;
+  std::atomic<uint64_t> next_reactor_{0};
   std::unique_ptr<WorkerPool> pool_;
-  mutable std::mutex conns_mu_;
-  std::unordered_map<int, std::shared_ptr<Conn>> conns_;  // by fd (IO thread mutates)
-  std::mutex post_mu_;
-  std::vector<std::function<void()>> posted_;
-  std::vector<std::weak_ptr<Conn>> flush_q_;
   std::atomic<size_t> inflight_{0};
   std::atomic<uint64_t> next_conn_id_{1};
   // TLS: SSL_CTX (opaque here so that this header does not need OpenSSL's)
   ssl_ctx_st* tls_ctx_ = nullptr;
-  std::vector<std::weak_ptr<Conn>> tls_kick_;  // IO thread: connections with decrypted input left in SSL
   std::atomic<uint64_t> tls_ok_{0}, tls_fail_{0}, tls_timeout_{0};
   // cached date header
   std::mutex date_mu_;

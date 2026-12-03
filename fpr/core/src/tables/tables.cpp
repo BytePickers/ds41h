@@ -1,6 +1,7 @@
 // tables.cpp
 // See include/tables.h.
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <tuple>
 
@@ -141,6 +142,7 @@ Status TableBuilder::build(const StepBatch& sb, const std::vector<int64_t>* row_
   const int64_t WT = WINDOW_PAGE_TOKENS, BT = PAGE_TOKENS, SW = SLIDING_WINDOW;
   const size_t S = sb.seqs.size(), NS = sources.size();
   std::vector<int64_t> flat_w;
+  std::vector<int64_t> seq_w_cnt(S, 0);
   std::vector<std::vector<int64_t>> flat_c(NS), coff(NS), clo(NS);
   std::vector<std::array<int64_t, 3>> upd;
   std::vector<int64_t> upd_pages;
@@ -155,6 +157,7 @@ Status TableBuilder::build(const StepBatch& sb, const std::vector<int64_t>* row_
     const WindowTable& wtab = *se.window_table;
     const int64_t woff = (int64_t)flat_w.size();
     for (int64_t b = lo_b; b < fdiv(last, WT) + 1; ++b) flat_w.push_back(wtab.get(b, -1));
+    seq_w_cnt[k] = (int64_t)flat_w.size() - woff;
     const std::vector<int64_t>& bt = *se.block_table;
     const int64_t nb = se.n_blocks ? se.n_blocks : (int64_t)bt.size();
     if (stub) {
@@ -201,17 +204,50 @@ Status TableBuilder::build(const StepBatch& sb, const std::vector<int64_t>* row_
   const std::vector<int64_t>& pos = sb.positions;
   const std::vector<int32_t>& seq_of = sb.seq_slot;
   if ((int64_t)pos.size() != n || (int64_t)seq_of.size() != n) return bad(err, "TableBuilder.build: row arrays != n_rows");
-  t.si.assign((size_t)(n * SW), -1);
+  t.si.resize((size_t)(n * SW));
   t.sl.assign((size_t)n, 0);
   t.ti_sources.assign(sources.begin(), sources.end());
   if (stub) { t.ti.assign(NS, {}); t.tl.assign(NS, {}); }
   if (n) {
+    // R6j: pre-expand per-sequence L1-resident window slots so each row's [lo..p] slice is a single memcpy (bit-identical)
+    std::vector<std::vector<int32_t>> seq_slots(S);
+    std::vector<int64_t> seq_tok_lo(S, 0), seq_tok_hi(S, 0);
+    std::vector<uint8_t> seq_ok(S, 0);
+    for (size_t k = 0; k < S; ++k) {
+      const int64_t cnt = seq_w_cnt[k];
+      if (cnt <= 0) continue;
+      const int64_t woff = rec[k][12], lo_b = rec[k][13];
+      bool ok = true;
+      for (int64_t m = 0; m < cnt; ++m) {
+        if (flat_w[(size_t)(woff + m)] < 0) { ok = false; break; }
+      }
+      if (!ok) continue;
+      auto& slv = seq_slots[k];
+      slv.resize((size_t)(cnt * WT));
+      int32_t* p_out = slv.data();
+      for (int64_t m = 0; m < cnt; ++m) {
+        const int32_t base = (int32_t)(flat_w[(size_t)(woff + m)] * WT);
+        for (int32_t j = 0; j < WT; ++j) p_out[m * WT + j] = base + j;
+      }
+      seq_tok_lo[k] = lo_b * WT;
+      seq_tok_hi[k] = (lo_b + cnt) * WT;
+      seq_ok[k] = 1;
+    }
     flat_w.push_back(-1);
     const int64_t nfw = (int64_t)flat_w.size();
     for (int64_t i = 0; i < n; ++i) {
-      const auto& R = rec[(size_t)seq_of[(size_t)i]];
+      const size_t q = (size_t)seq_of[(size_t)i];
+      const auto& R = rec[q];
       const int64_t p = pos[(size_t)i];
       const int64_t lo = std::max(R[8], p - (SW - 1));
+      const int64_t sl = p - lo + 1;
+      int32_t* dst = t.si.data() + (size_t)(i * SW);
+      if (seq_ok[q] && sl >= 1 && sl <= SW && lo >= seq_tok_lo[q] && p < seq_tok_hi[q]) {
+        std::memcpy(dst, seq_slots[q].data() + (size_t)(lo - seq_tok_lo[q]), (size_t)sl * sizeof(int32_t));
+        if (sl < SW) std::fill_n(dst + sl, (size_t)(SW - sl), -1);
+        t.sl[(size_t)i] = (int32_t)sl;
+        continue;
+      }
       for (int64_t j = 0; j < SW; ++j) {
         const int64_t idx = lo + j;
         const bool ok = idx <= p;
@@ -220,9 +256,9 @@ Status TableBuilder::build(const StepBatch& sb, const std::vector<int64_t>* row_
         if (!np_idx(R[12] + fdiv(idc, WT) - R[13], nfw, &fi)) return bad(err, "TableBuilder.build: window index out of range");
         const int64_t slot = flat_w[(size_t)fi] * WT + pmod(idc, WT);
         if (ok && slot < 0) return bad(err, "window page missing");
-        t.si[(size_t)(i * SW + j)] = ok ? (int32_t)slot : -1;
+        dst[(size_t)j] = ok ? (int32_t)slot : -1;
       }
-      t.sl[(size_t)i] = (int32_t)(p - lo + 1);
+      t.sl[(size_t)i] = (int32_t)sl;
     }
     for (size_t s = 0; s < (stub ? NS : 0); ++s) {
       const int64_t c = ratio_of(sources[s]), rpp = PAGE_TOKENS / c;

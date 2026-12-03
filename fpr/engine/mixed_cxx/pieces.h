@@ -23,7 +23,7 @@ typedef struct {                 // per rank, per bucket segment of a step; set 
   int32_t chain_input;           // Engine._inputs: s["chain_input"] (the first layer's x0 / res0 / ... unless chained)
   int32_t moe_variant;           // FprMoeVariant (mixed_plan.h) for this bucket in this step; -1 = Python p_moe
   int64_t moe_vcount;            // host sum of valid rows over all ranks (s["vcount"])
-  int32_t moe_n_wait, pad0_;     // 1d: AGCE per-source done events this rank's MoE waits first
+  int32_t moe_n_wait, agce_nv;   // 1d: AGCE waits; agce_nv = 0 (full) or valid_rows + 1 for variable-length AGCE copies
   cudaEvent_t moe_wait[4];
 } FprStepParams;
 

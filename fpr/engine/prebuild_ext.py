@@ -129,7 +129,12 @@ def _moe_x2_targets(E):
     Engine.moe_x2 loads it at init (engine/build/moe_x2 or MOE_X2_BUILD; ENG_MOE_X2_ASC selects the variant)."""
     stub = types.SimpleNamespace(log=print)
     root = Path(os.environ.get("MOE_X2_BUILD", os.path.join(E.PHYS, "engine/build/moe_x2")))
-    tag = f"_asc{1 if E.MOE_X2_ASC == '32' else 0}_fastepi1_pre0_slds1_w81"
+    d = {"X2_W8": "1", "X2_PRE": "0", "X2_ASC": "1" if E.MOE_X2_ASC == "32" else "0", "X2_FASTEPI": "1", "X2_SLDS": "1"}
+    if getattr(E, "MOE_X2_W8G2", False):
+        d["X2_W8G2"] = "1"
+    if getattr(E, "MOE_X2_G2CH", ""):
+        d["X2_G2CH"] = E.MOE_X2_G2CH
+    tag = "".join(f"_{k.lower().replace('mx_', '').replace('x2_', '')}{v}" for k, v in sorted(d.items()))
     return [("moe_x2", root / f"x2{tag}/moe_x2{tag}.so", lambda: E.Engine.moe_x2(stub))]
 
 

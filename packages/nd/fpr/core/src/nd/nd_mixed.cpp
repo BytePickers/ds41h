@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <tuple>
@@ -70,7 +71,8 @@ Status Engine::mixed_ext_init(std::string* err) {
     const int64_t S = std::max<int64_t>(rs.rx_S_max, 1);
     if (!ck(cudaHostAlloc((void**)&mx_start_h_[r], S * 8, cudaHostAllocPortable), "starts staging", err) ||
         !ck(cudaHostAlloc((void**)&mx_acc_h_[r], S * 4, cudaHostAllocPortable), "accepted staging", err) ||
-        !ck(cudaMalloc((void**)&mx_acc_d_[r], S * 4), "accepted device", err))
+        !ck(cudaMalloc((void**)&mx_acc_d_[r], S * 4), "accepted device", err) ||
+        !ck(cudaEventCreateWithFlags(&mx_acc_ev_[r], cudaEventDisableTiming), "accepted event", err))
       return Status::INTERNAL;
     const int64_t n = rs.h1_h_own.data != nullptr ? rs.h1_h_own.shape[0] : 0;   // HSD's S_max rows (h_own[r])
     mx_idx_nmax_ = std::max(mx_idx_nmax_, n);
@@ -109,6 +111,7 @@ Status Engine::mixed_ext_init(std::string* err) {
             !ck(cudaEventCreateWithFlags(&pcev_[r][i], cudaEventDisableTiming), "pagecopy event", err))
           return Status::INTERNAL;
       if (!ck(cudaMalloc((void**)&pcd_[r], (size_t)(2 * pc_cap_ * 8)), "pagecopy ids", err) ||
+          !ck(cudaEventCreateWithFlags(&pcpre_[r], cudaEventDisableTiming), "pagecopy pre event", err) ||
           !ck(cudaEventCreateWithFlags(&pcdone_[r], cudaEventDisableTiming), "pagecopy done event", err))
         return Status::INTERNAL;
       stats_["pagecopy_cap_pages"] = pc_cap_;   // per rank: 2 pinned sets + 1 device buffer
@@ -127,6 +130,8 @@ void Engine::mixed_free() {
     if (mx_start_h_[r]) cudaFreeHost(mx_start_h_[r]);
     if (mx_acc_h_[r]) cudaFreeHost(mx_acc_h_[r]);
     if (mx_acc_d_[r]) cudaFree(mx_acc_d_[r]);
+    if (mx_acc_ev_[r]) cudaEventDestroy(mx_acc_ev_[r]);
+    mx_acc_ev_[r] = nullptr;
     if (mx_idx_d_[r]) cudaFree(mx_idx_d_[r]);
     for (int ro = 0; ro < 2; ++ro)
       for (int i = 0; i < 2; ++i) {
@@ -146,8 +151,10 @@ void Engine::mixed_free() {
       pcev_[r][i] = nullptr;
     }
     if (pcd_[r]) cudaFree(pcd_[r]);
+    if (pcpre_[r]) cudaEventDestroy(pcpre_[r]);
     if (pcdone_[r]) cudaEventDestroy(pcdone_[r]);
     pcd_[r] = nullptr;
+    pcpre_[r] = nullptr;
     pcdone_[r] = nullptr;
     for (int i = 0; i < 2; ++i) {
       if (mxx_h_[r][i]) cudaFreeHost(mxx_h_[r][i]);
@@ -327,11 +334,16 @@ Status Engine::begin(const std::vector<StepBatch>& b, const std::vector<CompactT
       if (err) *err = std::string("nd_mixed: rowexp ring_ops / expand: ") + cudaGetErrorString(cudaPeekAtLastError());
       return Status::INTERNAL;
     }
-    // ---- starts.append(rx.out["start"][:max(S, 1)].to("cpu", non_blocking=False)[:S].tolist())
+    // ---- enqueue starts D2H on all ranks before synchronizing so all 4 GPUs overlap
     const int64_t ns = std::max<int64_t>(S, 1);
-    if (!ck(cudaMemcpyAsync(mx_start_h_[r], rs.rx_start.data, ns * 8, cudaMemcpyDeviceToHost, ss), "starts D2H", err) ||
-        !ck(cudaStreamSynchronize(ss), "starts D2H", err))
+    if (!ck(cudaMemcpyAsync(mx_start_h_[r], rs.rx_start.data, ns * 8, cudaMemcpyDeviceToHost, ss), "starts D2H", err))
       return Status::INTERNAL;
+  }
+  for (int r = 0; r < W; ++r) {
+    const FprEhRankState& rs = h_->ranks[r];
+    const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+    if (!ck(cudaStreamSynchronize((cudaStream_t)rs.step_stream), "starts D2H", err)) return Status::INTERNAL;
+    const int64_t S = (int64_t)b[r].seqs.size();
     starts[r].assign(mx_start_h_[r], mx_start_h_[r] + S);
   }
   s = host_->fallback_resolve(b, starts, &out->rb, err);   // _fb_rows
@@ -776,9 +788,20 @@ Status Engine::sync(Ctx* c, std::string* err) {
     if (err) *err = "nd_mixed: sync outside an open step";
     return Status::INTERNAL;
   }
-  for (int r = 0; r < h_->n_ranks; ++r) {   // Engine.sync(): torch.cuda.synchronize(d) for d in devs
-    const c10::cuda::CUDAGuard dg((c10::DeviceIndex)h_->ranks[r].device);
-    if (!ck(cudaDeviceSynchronize(), "mixed step sync", err)) return Status::INTERNAL;
+  static const bool stream_sync = [] {
+    const char* v = std::getenv("ND_MIXED_STREAM_SYNC");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
+  for (int r = 0; r < h_->n_ranks; ++r) {
+    const FprEhRankState& rs = h_->ranks[r];
+    const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+    if (stream_sync) {
+      if (!ck(cudaStreamSynchronize((cudaStream_t)rs.step_stream), "mixed step stream sync", err)) return Status::INTERNAL;
+      if (rs.xstream != nullptr && !ck(cudaStreamSynchronize((cudaStream_t)rs.xstream), "mixed step xstream sync", err))
+        return Status::INTERNAL;
+    } else {
+      if (!ck(cudaDeviceSynchronize(), "mixed step sync", err)) return Status::INTERNAL;
+    }
   }
   mixed_tick("sync", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
   return Status::OK;
@@ -858,19 +881,40 @@ Status Engine::issue_page_copies_(Ctx* c, const std::vector<PageCopyBatch>& grou
   };
   std::array<bool, NW> dst_touched{};
   int64_t pages = 0;
-  {  // begin's drain synchronizes step_stream + xstream per rank, not the device: a source page an
-     // earlier op on ANOTHER stream of the source rank (or a reader of a destination page on another stream) still
-     // touches would race the copy. Copies are rare (migrations), so every touched device (source and destination) is
-     // synchronized device-wide before the first copy: strictly stronger than an event per touched source stream.
+  {
+    static const bool pc_async = [] {
+      const char* v = std::getenv("ND_PAGECOPY_ASYNC");
+      return !(v != nullptr && std::strcmp(v, "0") == 0);
+    }();
     std::array<bool, NW> touched{};
     for (const PageCopyBatch& g : groups)
       if (!g.src_pages.empty()) touched[g.src_rank] = touched[g.dst_rank] = true;
     const auto ts = std::chrono::steady_clock::now();
-    for (int d = 0; d < h_->n_ranks; ++d) {
-      if (!touched[d]) continue;
-      const c10::cuda::CUDAGuard dg((c10::DeviceIndex)h_->ranks[d].device);
-      if (!ck(cudaDeviceSynchronize(), "pagecopy pre-sync", err)) return Status::INTERNAL;
-      stats_[px + "_page_copy_presyncs"]++;
+    if (pc_async) {
+      // Stream-ordered cross-rank pre-sync: record an event on each touched rank's step_stream and have every
+      // destination step_stream wait on its source ranks' events, avoiding host-blocking cudaDeviceSynchronize().
+      for (int d = 0; d < h_->n_ranks; ++d) {
+        if (!touched[d]) continue;
+        const c10::cuda::CUDAGuard dg((c10::DeviceIndex)h_->ranks[d].device);
+        if (!ck(cudaEventRecord(pcpre_[d], (cudaStream_t)h_->ranks[d].step_stream), "pagecopy pre event", err))
+          return Status::INTERNAL;
+      }
+      std::array<std::array<bool, NW>, NW> waited{};
+      for (const PageCopyBatch& g : groups) {
+        if (g.src_pages.empty() || g.src_rank == g.dst_rank || waited[g.dst_rank][g.src_rank]) continue;
+        waited[g.dst_rank][g.src_rank] = true;
+        const c10::cuda::CUDAGuard dg((c10::DeviceIndex)h_->ranks[g.dst_rank].device);
+        if (!ck(cudaStreamWaitEvent((cudaStream_t)h_->ranks[g.dst_rank].step_stream, pcpre_[g.src_rank], 0),
+                "pagecopy pre wait", err))
+          return Status::INTERNAL;
+      }
+    } else {
+      for (int d = 0; d < h_->n_ranks; ++d) {
+        if (!touched[d]) continue;
+        const c10::cuda::CUDAGuard dg((c10::DeviceIndex)h_->ranks[d].device);
+        if (!ck(cudaDeviceSynchronize(), "pagecopy pre-sync", err)) return Status::INTERNAL;
+        stats_[px + "_page_copy_presyncs"]++;
+      }
     }
     stats_[px + "_page_copy_presync_us"] +=
         (int64_t)std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts).count();
@@ -1143,11 +1187,15 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
     cudaStream_t ss = (cudaStream_t)rs.step_stream;
     if (!ck(cudaMemcpyAsync(set.ns[r], rs.num_sampled.data, n * 4, cudaMemcpyDeviceToHost, ss), "result ns", err) ||
         !ck(cudaMemcpy2DAsync(set.smp[r], K1 * 8, rs.sampled.data, rs.sampled.stride[0] * 8, K1 * 8, n,
-                              cudaMemcpyDeviceToHost, ss), "result sampled", err) ||
-        !ck(cudaStreamSynchronize(ss), "result copies", err))
+                              cudaMemcpyDeviceToHost, ss), "result sampled", err))
       return Status::INTERNAL;
     ns[r] = set.ns[r];
     smp[r] = set.smp[r];
+  }
+  for (int r : act) {
+    const FprEhRankState& rs = h_->ranks[r];
+    const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+    if (!ck(cudaStreamSynchronize((cudaStream_t)rs.step_stream), "result copies", err)) return Status::INTERNAL;
   }
   results_from(&tmp, ns.data(), smp.data(), &b);   // (jY) ACCSTAT's context bin reads b[r].seqs[si].start
   *out = tmp.res;
@@ -1159,6 +1207,10 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
       prev_[se.rid] = PrevOf{(int64_t)r, (int64_t)si, step_serial_};
     }
   // D13._fallback's tail: accepted per sequence (decode = HSD's count, prefill = n_rows) -> rx.accepted -> rx.end()
+  static const bool acc_nosync = [] {
+    const char* v = std::getenv("ND_MIXED_ACC_NOSYNC");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
   for (int r = 0; r < W && r < (int)mb.rb.size(); ++r) {
     const StepBatch& rb = mb.rb[r];
     const int64_t S = (int64_t)rb.seqs.size();
@@ -1167,10 +1219,16 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
     const std::vector<std::pair<Rid, int32_t>>& acc = r < (int)out->size() ? (*out)[r].accepted
                                                                           : std::vector<std::pair<Rid, int32_t>>{};
     const std::vector<int64_t> a = host_->fallback_accepted(rb, acc);
-    for (int64_t k = 0; k < S; ++k) mx_acc_h_[r][k] = (int32_t)a[k];
     const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
     cudaStream_t ss = (cudaStream_t)rs.step_stream;
+    if (acc_nosync && mx_acc_ev_[r] != nullptr &&
+        !ck(cudaEventSynchronize(mx_acc_ev_[r]), "accepted host reuse", err))
+      return Status::INTERNAL;
+    for (int64_t k = 0; k < S; ++k) mx_acc_h_[r][k] = (int32_t)a[k];
     if (!ck(cudaMemcpyAsync(mx_acc_d_[r], mx_acc_h_[r], S * 4, cudaMemcpyHostToDevice, ss), "accepted H2D", err))
+      return Status::INTERNAL;
+    if (acc_nosync && mx_acc_ev_[r] != nullptr &&
+        !ck(cudaEventRecord(mx_acc_ev_[r], ss), "accepted H2D event", err))
       return Status::INTERNAL;
     const int32_t* b32 = reinterpret_cast<const int32_t*>(rs.rx_b32_d.ptr);
     FprRowexpAdvanceArgs ad{};
@@ -1187,7 +1245,7 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
       if (err) *err = std::string("nd_mixed: rowexp.advance: ") + cudaGetErrorString(cudaPeekAtLastError());
       return Status::INTERNAL;
     }
-    if (!ck(cudaDeviceSynchronize(), "fallback device sync", err)) return Status::INTERNAL;   // torch.cuda.synchronize(dev)
+    if (!acc_nosync && !ck(cudaDeviceSynchronize(), "fallback device sync", err)) return Status::INTERNAL;
   }
   mixed_tick("finish", us_since(t0));
   return Status::OK;

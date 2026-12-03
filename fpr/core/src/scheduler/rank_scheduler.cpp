@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <tuple>
@@ -13,6 +15,12 @@
 namespace fpr {
 
 namespace {
+
+inline bool env_on(const char* k, bool def) {
+  const char* v = std::getenv(k);
+  if (!v || !*v) return def;
+  return std::strcmp(v, "0") != 0;
+}
 
 constexpr double INF = std::numeric_limits<double>::infinity();
 
@@ -324,6 +332,7 @@ void RankScheduler::abort(const Rid& rid) {
     free_uid(*req);
   }
   pf_discard(req.get());
+  req->pending_migrate_dst = -1;
   req->phase = Phase::FINISHED;
 }
 
@@ -396,6 +405,10 @@ StepPlan RankScheduler::schedule(double now) {
   plan.loads.assign(R(), RankLoad());
   int64_t K1 = k1();
 
+  // 0. drain pending async hold-and-migrate requests once their previous in-flight step finishes
+  if (cfg.async_mode && env_on("PHYS_SCHED_ASYNC_REBAL", true))
+    drain_pending_migrations_(plan, copy_budget);
+
   // 1. decode rows
   std::vector<ReqP> snap = running_;
   for (auto& qp : snap) {
@@ -428,8 +441,9 @@ StepPlan RankScheduler::schedule(double now) {
     if (cfg.async_mode) q.inflight += 1;
   }
 
-  // 2. rebalance
-  if (cfg.rebalance && cfg.placement == "balanced" && fmod_(step, cfg.rebalance_every) == 0 && !cfg.async_mode)
+  // 2. rebalance (in async mode, request_move_ holds the victim 1 step until inflight == 0, then migrates)
+  if (cfg.rebalance && cfg.placement == "balanced" && fmod_(step, cfg.rebalance_every) == 0 &&
+      (!cfg.async_mode || env_on("PHYS_SCHED_ASYNC_REBAL", true)))
     maybe_rebalance(plan, copy_budget);
 
   // 3. admission
@@ -470,7 +484,18 @@ bool RankScheduler::allocate_or_relieve(SReq& q, int64_t start, int64_t end, Ste
     auto key = [](const SReq* x) { return std::make_tuple(x->priority, orv(x->admit_time, 0.0), x->rid); };
     for (size_t i = 1; i < vs.size(); ++i)
       if (!(key(vs[i]) < key(victim))) victim = vs[i];   // the last of the maximal keys (stable sort, [-1])
-    bool moved = (cfg.async_mode && victim->phase == Phase::DECODE) ? false : move(*victim, plan, budget, q.rank);
+    bool moved = false;
+    if (cfg.async_mode && victim->phase == Phase::DECODE) {
+      if (env_on("PHYS_SCHED_ASYNC_REBAL", true) && victim->pending_migrate_dst == -1) {
+        if (victim->inflight == 0 && !victim->first_pending) {
+          moved = move(*victim, plan, budget, q.rank);
+        } else if (victim != &q) {
+          moved = request_move_(*victim, plan, budget, q.rank, -1);
+        }
+      }
+    } else {
+      moved = move(*victim, plan, budget, q.rank);
+    }
     if (!moved) preempt(*victim, plan);
     unschedule(plan, victim->rid);
     if (victim == &q || moved || cfg.async_mode) return false;
@@ -481,12 +506,18 @@ bool RankScheduler::allocate_or_relieve(SReq& q, int64_t start, int64_t end, Ste
 void RankScheduler::unschedule(StepPlan& plan, const Rid& rid) {
   std::vector<int> ranks;
   bool any = false;
+  int64_t dec_removed = 0;
   for (const SeqWork& w : plan.work)
     if (w.rid == rid) {
       any = true;
+      if (w.kind == "decode") ++dec_removed;
       if (std::find(ranks.begin(), ranks.end(), w.rank) == ranks.end()) ranks.push_back(w.rank);
     }
   if (!any) return;
+  if (cfg.async_mode && dec_removed > 0) {
+    auto it = reqs.find(rid);
+    if (it != reqs.end() && it->second->inflight >= dec_removed) it->second->inflight -= dec_removed;
+  }
   plan.work.erase(std::remove_if(plan.work.begin(), plan.work.end(), [&](const SeqWork& w) { return w.rid == rid; }),
                   plan.work.end());
   for (int r : ranks) {
@@ -501,6 +532,7 @@ void RankScheduler::preempt(SReq& q, StepPlan& plan) {
   if (!q.cp_shadows.empty()) drop_shadows(q);
   kv_free(q.rid, defer(true));
   q.inflight = 0;
+  q.pending_migrate_dst = -1;
   q.first_pending = false;
   ReqP keep = nullptr;
   for (auto& x : running_) if (x.get() == &q) { keep = x; break; }
@@ -562,6 +594,44 @@ bool RankScheduler::move(SReq& q, StepPlan& plan, int64_t& budget, int exclude, 
   return false;
 }
 
+void RankScheduler::drain_pending_migrations_(StepPlan& plan, int64_t& budget) {
+  for (auto& qp : running_) {
+    SReq& q = *qp;
+    if (q.pending_migrate_dst == -1) continue;
+    if (q.phase != Phase::DECODE || !q.in_running) {
+      q.pending_migrate_dst = -1;
+      continue;
+    }
+    if (q.inflight > 0 || q.first_pending) {
+      if (q.skip_until_step <= plan.step) q.skip_until_step = plan.step + 1;
+      continue;
+    }
+    const int dst = q.pending_migrate_dst >= 0 ? q.pending_migrate_dst : -1;
+    q.pending_migrate_dst = -1;
+    move(q, plan, budget, q.rank, dst);
+  }
+}
+
+bool RankScheduler::request_move_(SReq& q, StepPlan& plan, int64_t& budget, int exclude, int dst) {
+  if (!cfg.async_mode) return move(q, plan, budget, exclude, dst);
+  if (!q.cp_shadows.empty()) return false;
+  if (cfg.image_pin && q.pinned()) {
+    stat("image_moves_refused") += 1;
+    return false;
+  }
+  int64_t need_bytes = (int64_t)kv_->block_table(q.rid).size() * paged_bpp_ +
+                       (int64_t)kv_->window_table(q.rid).size() * window_bpp_;
+  if (need_bytes > budget) return false;
+  if (dst >= 0 && n_on_rank(dst) >= seats_per_rank()) return false;
+  unschedule(plan, q.rid);
+  if (q.inflight == 0 && !q.first_pending) return move(q, plan, budget, exclude, dst);
+  // Hold for 1 step so the previous async decode on q.rank completes before kv_->migrate() copies its pages.
+  q.pending_migrate_dst = dst >= 0 ? dst : -2;
+  q.skip_until_step = std::max(q.skip_until_step, plan.step + 1);
+  stat("async_migrate_holds") += 1;
+  return true;
+}
+
 // -- decode buckets (SchedConfig.bucket_aware)
 std::vector<int64_t> RankScheduler::buckets_() const {
   std::vector<int64_t> B;
@@ -611,7 +681,7 @@ bool RankScheduler::bucket_rebalance(StepPlan& plan, int64_t& budget, const std:
     if (!q || b < qbt) { q = x; qbt = b; }
   }
   if (!q) return false;
-  if (!move(*q, plan, budget, hi, lo)) return false;
+  if (!request_move_(*q, plan, budget, hi, lo)) return false;
   unschedule(plan, q->rid);
   imbalance_steps = 0;
   stat("bucket_moves") += 1;
@@ -653,7 +723,7 @@ void RankScheduler::maybe_rebalance(StepPlan& plan, int64_t& budget) {
     std::vector<int64_t> rows = seat_rows_();
     if (past_goal_(B, rows, goal_bucket_(B, rows, 0), lo)) return;
   }
-  if (move(*best, plan, budget, hi, lo)) {
+  if (request_move_(*best, plan, budget, hi, lo)) {
     unschedule(plan, best->rid);
     imbalance_steps = 0;
   }
@@ -751,12 +821,18 @@ std::vector<std::pair<int, int>> RankScheduler::placement_order(SReq& q, const s
     for (int r : order) if (seats[r]) out.emplace_back(r, -1);
     return out;
   }
-  std::vector<double> dec(Rn, 0.0), back(Rn, 0.0);
+  const bool idx_aware = env_on("PHYS_SCHED_IDX_PLACE", true);
+  std::vector<double> dec(Rn, 0.0), idx_us(Rn, 0.0), back(Rn, 0.0);
   for (auto& x : running_) {
-    dec[x->rank] += decode_load(*x);
+    const double d = decode_load(*x);
+    const double ix = cost.p.idx_dec_us_per_pos * FULL_POS_PER_CTX * (double)x->num_tokens();
+    dec[x->rank] += idx_aware ? std::max(0.0, d - ix) : d;
+    idx_us[x->rank] += ix;
     back[x->rank] += backlog_us(*x);
   }
-  double add = cost.decode_seq_rank_us(q.prefill_end, k1());
+  const double add_full = cost.decode_seq_rank_us(q.prefill_end, k1());
+  const double add_idx = cost.p.idx_dec_us_per_pos * FULL_POS_PER_CTX * (double)q.prefill_end;
+  const double add = idx_aware ? std::max(0.0, add_full - add_idx) : add_full;
   int best_src = 0;
   for (int r = 1; r < Rn; ++r) if (hits[r] > hits[best_src]) best_src = r;
   struct Cand { double peak, pf; bool copy; int r, src; bool past = false; };
@@ -767,11 +843,16 @@ std::vector<std::pair<int, int>> RankScheduler::placement_order(SReq& q, const s
     int64_t eff = src >= 0 ? hits[src] : hits[r];
     int64_t hit, cached, replay;
     kv_->hit_after_cap(eff, q.prefill_end, &hit, &cached, &replay);
-    double peak = 0.0;
+    double peak = 0.0, peak_idx = 0.0;
     for (int i = 0; i < Rn; ++i) {
-      double v = dec[i] + (i == r ? add : 0.0);
+      const double v = dec[i] + (i == r ? add : 0.0);
       peak = i ? std::max(peak, v) : v;
+      if (idx_aware) {
+        const double iv = idx_us[i] + (i == r ? add_idx : 0.0);
+        peak_idx = i ? std::max(peak_idx, iv) : iv;
+      }
     }
+    peak += peak_idx;
     double pf = back[r] + cost.prefill_rank_us(replay, q.prefill_end - replay);
     cands.push_back(Cand{peak, pf, src >= 0, r, src});
   }
@@ -1393,6 +1474,11 @@ std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<s
                                        double now) {
   std::vector<Rid> finished;
   std::vector<ReqP> fin_objs;
+  std::unordered_map<Rid, int32_t> acc_map;
+  if (accepted.size() > 8) {
+    acc_map.reserve(accepted.size() * 2);
+    for (const auto& a : accepted) acc_map[a.first] = a.second;   // last value of a key wins
+  }
   for (const SeqWork& w : plan.work) {
     auto it = reqs.find(w.rid);
     if (it == reqs.end()) continue;
@@ -1400,10 +1486,15 @@ std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<s
     SReq& q = *qp;
     if (q.phase == Phase::FINISHED || !q.in_running) continue;
     if (w.kind == "decode") {
-      const std::pair<Rid, int32_t>* acc = nullptr;
-      for (auto& a : accepted) if (a.first == w.rid) acc = &a;   // (dict: the last value of a key wins)
-      if (!acc) { fail("update: KeyError " + w.rid); return finished; }
-      int64_t a = acc->second;
+      int64_t a = -1;
+      bool found = false;
+      if (!acc_map.empty()) {
+        auto ait = acc_map.find(w.rid);
+        if (ait != acc_map.end()) { a = ait->second; found = true; }
+      } else {
+        for (auto& kv : accepted) if (kv.first == w.rid) { a = kv.second; found = true; }
+      }
+      if (!found) { fail("update: KeyError " + w.rid); return finished; }
       if (!(1 <= a && a <= w.n)) { fail("update: AssertionError " + w.rid); return finished; }
       a = std::min(a, q.max_new_tokens - q.num_output);
       q.num_computed += a;

@@ -4,6 +4,12 @@
 // reproduced with a 3-line .cu). pm_rs_cabi.cu calls agrs_lt_mm() for its two shared-expert GEMMs (pool threads).
 // ONE fpr_lt state for this .so; FPR's mixed_cxx_ltwarm warms it through the C entry fpr_agrs_lt_warm (+ fpr_agrs_lt_warm_dump).
 #include <torch/extension.h>
+#include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/core/stack.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <mutex>
+#include <string>
 
 #include "fpr_lt.h"
 
@@ -11,3 +17,84 @@ FPR_LT_DEFINE_WARM_ENTRY(fpr_agrs_lt_warm)
 
 // y = a @ w^T (w un-transposed [N, K]) = at::mm_out(y, a, w.t()); site = the caller's label in fpr_lt's key dump
 void agrs_lt_mm(at::Tensor& y, const at::Tensor& a, const at::Tensor& w, const char* site) { fpr_lt::mm(y, a, w, site); }
+
+namespace {
+std::mutex g_dg_mu;
+void (*g_ext_dg_lock)(void) = nullptr;
+void (*g_ext_dg_unlock)(void) = nullptr;
+bool g_dg_ready = false;
+c10::OperatorHandle* g_dg_gemm = nullptr;
+c10::OperatorHandle* g_dg_set_sms = nullptr;
+c10::OperatorHandle* g_dg_get_sms = nullptr;
+int g_dg_base_sms[32] = {};
+
+struct DgLockGuard {
+  void (*u)(void) = nullptr;
+  std::unique_lock<std::mutex> lk;
+  DgLockGuard() {
+    auto l = g_ext_dg_lock;
+    auto ul = g_ext_dg_unlock;
+    if (l && ul) {
+      l();
+      u = ul;
+    } else {
+      lk = std::unique_lock<std::mutex>(g_dg_mu);
+    }
+  }
+  ~DgLockGuard() {
+    if (u) u();
+  }
+};
+}  // namespace
+
+void agrs_dg_set_lock(int64_t lock_fn, int64_t unlock_fn) {
+  std::lock_guard<std::mutex> lk(g_dg_mu);
+  g_ext_dg_lock = reinterpret_cast<void (*)(void)>(static_cast<uintptr_t>(lock_fn));
+  g_ext_dg_unlock = reinterpret_cast<void (*)(void)>(static_cast<uintptr_t>(unlock_fn));
+}
+
+void agrs_dg_init_ops() {
+  DgLockGuard lk;
+  if (g_dg_ready) return;
+  auto& D = c10::Dispatcher::singleton();
+  g_dg_gemm = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::fp8_fp4_gemm_nt", ""));
+  g_dg_set_sms = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::set_num_sms", ""));
+  g_dg_get_sms = new c10::OperatorHandle(D.findSchemaOrThrow("deep_gemm::get_num_sms", ""));
+  int ndev = 0;
+  cudaGetDeviceCount(&ndev);
+  for (int d = 0; d < ndev && d < 32; ++d) {
+    int sms = 132;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d);
+    g_dg_base_sms[d] = sms;
+  }
+  g_dg_ready = true;
+}
+
+// R6: DeepGEMM FP8 1D2D GEMM for shared expert inside pm_core (thread-safe across 4 rank threads)
+bool agrs_dg_fp8_mm(at::Tensor& y, const at::Tensor& xq, const at::Tensor& xs, const at::Tensor& wq,
+                    const at::Tensor& ws, int dev, cudaStream_t stream) {
+  DgLockGuard lk;
+  if (!g_dg_ready || dev < 0 || dev >= 32) return false;
+  c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(stream, static_cast<c10::DeviceIndex>(dev)));
+  const int64_t target_sms = std::max<int64_t>(1, int64_t(g_dg_base_sms[dev]) - 2 * int64_t(dev));
+  torch::jit::Stack st;
+  g_dg_get_sms->callBoxed(&st);
+  const int64_t old_sms = st.back().toInt();
+  st.clear();
+  st.emplace_back(target_sms);
+  g_dg_set_sms->callBoxed(&st);
+  try {
+    st = {xq, xs, wq, ws, y, c10::IValue(), c10::IValue(), c10::IValue(), c10::IValue(),
+          std::string("nk"), true, c10::IValue()};
+    g_dg_gemm->callBoxed(&st);
+  } catch (...) {
+    st.clear();
+    st.emplace_back(old_sms);
+    g_dg_set_sms->callBoxed(&st);
+    throw;
+  }
+  st.clear();
+  st.emplace_back(old_sms);
+  g_dg_set_sms->callBoxed(&st);
+  return true;
+}

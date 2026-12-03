@@ -105,6 +105,26 @@ def _reserve(eng, E) -> None:
         fr = _state["fr"] or APC.FusedRSC(eng.prod_moe(), devices=[torch.device(d).index for d in eng.devs])
         nbytes = fr.reserve(eng.devs, T)
         _state["ws"] = dict(fr.ws)
+        if os.environ.get("FPR_PM_SH_FP8", "0") == "1" and hasattr(fr.e, "cabi_register_sh_fp8"):
+            nreg = 0
+            warmed = set()
+            for r, d in enumerate(eng.devs):
+                di = torch.device(d).index
+                for L in eng.layers:
+                    lw = eng.lw[r][L]
+                    p8s = lw.get("A8sh")
+                    if p8s is not None and "sh13" in p8s and "sh2" in p8s:
+                        fw13, fw2 = p8s["sh13"], p8s["sh2"]
+                        fr.e.cabi_register_sh_fp8(lw["sw13"], fw13.w, fw13.ws, lw["sw2"], fw2.w, fw2.ws)
+                        nreg += 1
+                        if di not in warmed:
+                            sh_min_t = max(256, int(os.environ.get("FPR_PM_SH_FP8_MIN_T", "4096")))
+                            sh_max_t = max(T, sh_min_t)
+                            with torch.cuda.device(d):
+                                for tw in range(sh_min_t, sh_max_t + 1, 128):
+                                    fr.e.cabi_warm_sh_fp8(tw, fw13.w, fw13.ws, fw2.w, fw2.ws)
+                            warmed.add(di)
+            eng.log(f"engine: FPR_PM_SH_FP8=1: registered {nreg} FP8 shared-expert slices and warmed {len(warmed)} GPUs")
     else:
         fr = _state["fr"] or agrs_pmws.FusedRSWS(eng.prod_moe())
         nbytes = agrs_pmws.reserve(eng.devs, T, H, Ex, I)

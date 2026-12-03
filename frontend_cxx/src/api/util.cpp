@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
+#include <cstring>
 
 namespace fe::api {
 
@@ -95,6 +97,11 @@ std::pair<size_t, size_t> truncation_slice(size_t n, std::optional<int64_t> trun
 }
 
 void Pump::push(GenOutput&& o) {
+  static const bool async_pump = [] {
+    const char* v = std::getenv("FE_PUMP_ASYNC");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
+  std::shared_ptr<Pump> self;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (done_) return;
@@ -108,8 +115,13 @@ void Pump::push(GenOutput&& o) {
       return;
     }
     running_ = true;
+    if (async_pump) self = weak_from_this().lock();
   }
-  run();
+  if (self && resp_) {
+    resp_->post([self = std::move(self)] { self->run(); });
+  } else {
+    run();
+  }
 }
 
 void Pump::kick() {

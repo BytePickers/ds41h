@@ -199,6 +199,12 @@ MOE_X2 = os.environ.get("ENG_MOE_X2", "0") == "1"
     # official numerics, kernels/w8a8/act_quant.cuh). moe_x2 is imported / JIT-built only when on (Engine.moe_x2).
 MOE_X2_ASC = os.environ.get("ENG_MOE_X2_ASC", "tok")
 MOE_X2_MINR = int(os.environ.get("ENG_MOE_X2_MINR", "128"))
+MOE_X2_MAXR = int(os.environ.get("ENG_MOE_X2_MAXR", "192"))
+MOE_X2_G2 = os.environ.get("ENG_MOE_X2_G2", "0") == "1"     # R6: moe_x2 W4A16 GEMM2 with MX_PDL=1 (bit-exact to v4.gemm2r, -0.5 ms @ C256)
+A8_SH_MINR = int(os.environ.get("ENG_A8_SH_MINR", "0"))      # R6g: min decode R for FP8 shared expert (BF16 beats FP8 for R <= 320)
+MOE_X2_W8G2 = os.environ.get("ENG_MOE_X2_W8G2", "0") == "1"   # R5: full W4A8 decode MoE (e4m3 H + W4A8 GEMM2 + MX_PDL=1)
+MOE_X2_G2CH = os.environ.get("ENG_MOE_X2_G2CH", "").strip()
+PF_ACT8_DENSE_ALL = os.environ.get("ENG_PF_ACT8_DENSE_ALL", "0") == "1"   # R5: fold A8 (qkv, q_b, wo_b) for all 40 layers
 MEM_TRACE = os.environ.get("ENG_MEM_TRACE", "0") == "1"   # one log line per mixed step with
     # its composition (prefill rows / sequences / longest prefill context, decode rows, prefill-attention workspace bytes)
     # and its peak allocated memory per GPU: the data for bounding the mixed step's peak (the agent-soak OOMs)
@@ -1087,7 +1093,7 @@ class Engine:
                 else:
                     ent = Wt.load(f"attn_L{L}_v1", lambda L=L: Wt.build_attn(L), dev)
                 qb16 = ent.get("wq_b") if ((QB16_LOAD and L <= 20) or QB16_DECODE) else None   # (finish_attn drops it)
-                raw_qb = ent.get("_raw_wq_b") if "qb" in getattr(EA, "DENSE8_ADD", ()) else None   # (host e4m3 + scales; finish_attn pops it)
+                raw_qb = ent.get("_raw_wq_b") if ("qb" in getattr(EA, "DENSE8_ADD", ()) or (PF_ACT8_DENSE_LOAD and PF_ACT8_DENSE_ALL)) else None   # (host e4m3 + scales; finish_attn pops it)
                 AW = Wt.finish_attn(ent, dev, css[r][RATIO[L]], cfg.w8a16)
                 if EA.DENSE8:   # this rank's bf16 quarter for C1 + the folded e4m3 wo_a / wo_b (A8c)
                     AW["wo_aT_c1"] = wo_aT_h[2 * r:2 * r + 2].contiguous().to(dev)              # [2][4096][1024]
@@ -1107,7 +1113,8 @@ class Engine:
                     del woa_ref
                     P8.pop("_stats", None)
                     AW["A8c"] = P8
-                    del e8, src8, raw_qb
+                    del e8, src8
+                    raw_qb = None
                 if WO_W8A16:   # ENG_WO_W8A16 (R2): this rank's bf16 quarter for C1 / TP-wo + the W8A16 wo_a / wo_b
                     if not WO_ONECOPY:   # (ENG_WO_ONECOPY: no quarters; views of the packed copy below)
                         AW["wo_aT_c1"] = wo_aT_h[2 * r:2 * r + 2].contiguous().to(dev)              # [2][4096][1024]
@@ -1142,10 +1149,26 @@ class Engine:
                             wo_b=W8.repack(wb[:, 2048 * r:2048 * (r + 1)].contiguous().to(dev), sb[:, 64 * r:64 * (r + 1)].contiguous().to(dev)))
                     del e8
                 AW["L"] = L
-                if PF_ACT8_DENSE_LOAD and L <= 20:
+                if PF_ACT8_DENSE_LOAD and (PF_ACT8_DENSE_ALL or L <= 20):
                     A8 = EA._a8()
-                    with _A8_LOCK:   # (DeepGEMM / vLLM lazy init: not thread-safe)
-                        AW["A8"] = A8.prepare(Wt.load(f"act8_L{L}_raw_v1", lambda L=L: A8.build_raw(L), dev))
+                    if PF_ACT8_DENSE_ALL:
+                        e8a = Wt.load(f"attn8_L{L}_v1", lambda L=L: Wt.build_attn8(L), None)
+                        src_a8 = {"qkv": e8a["wqkv_a"], "wo_b": e8a["wo_b"]}
+                        if A8.WOA8:
+                            src_a8["wo_a"] = e8a["wo_a"]
+                        if raw_qb is not None:
+                            src_a8["q_b"] = raw_qb
+                        with _A8_LOCK:   # (DeepGEMM / vLLM lazy init: not thread-safe)
+                            P8a = A8.prepare({k: tuple(t.to(dev) for t in v) for k, v in src_a8.items()}, woa=A8.WOA8)
+                        P8a.pop("_woa_ref", None)
+                        P8a.pop("_stats", None)
+                        AW["A8"] = P8a
+                        del e8a, src_a8
+                    else:
+                        with _A8_LOCK:   # (DeepGEMM / vLLM lazy init: not thread-safe)
+                            AW["A8"] = A8.prepare(Wt.load(f"act8_L{L}_raw_v1", lambda L=L: A8.build_raw(L), dev))
+                if raw_qb is not None:
+                    del raw_qb
                 assert AW["ratio"] == RATIO[L], (L, AW["ratio"])
                 ex = Wt.load(f"L{L}_r{r}_raw_experts_v1", lambda L=L: Wt.build_raw_experts(L, r), dev)
                 raw_m = Wt.load(f"mhc_L{L}_v1", lambda L=L: Wt.build_mhc(L), dev)
@@ -1153,8 +1176,9 @@ class Engine:
                 if self.mhcf is not None:
                     m["fa_f"], m["ff_f"] = self.mhcf.prep_f(raw_m["fa_raw"]), self.mhcf.prep_f(raw_m["ff_raw"])
                 dn = Wt.load(f"L{L}_r{r}_dense_v1", lambda L=L: Wt.build_dense(L, r), dev)
-                if "sh" in getattr(EA, "DENSE8_ADD", ()):   # ENG_C128_DENSE8_ADD sh: this rank's shared-expert slice, folded e4m3 (p_moe)
-                    d8 = Wt.load(f"L{L}_r{r}_dense8_v1", lambda L=L: Wt.build_dense8(L, r), None)
+                if "sh" in getattr(EA, "DENSE8_ADD", ()) or os.environ.get("ENG_A8_SH", "0") == "1":   # 8-bit shared-expert slice, folded e4m3 (p_moe)
+                    d8 = (Wt.load(f"L{L}_r{r}_dense8_v1", lambda L=L: Wt.build_dense8(L, r), None)
+                          if "sh" in getattr(EA, "DENSE8_ADD", ()) else Wt.build_dense8(L, r))
                     with _A8_LOCK:   # (DeepGEMM / vLLM lazy init: not thread-safe)
                         P8s = EA._a8().prepare({k: tuple(t.to(dev) for t in d8[k]) for k in ("sh13", "sh2")})
                     P8s.pop("_stats", None)
@@ -1168,6 +1192,21 @@ class Engine:
             list(ex_.map(load_item, items))
         log(f"engine: weights of layers {self.layers[0]}..{self.layers[-1]} on {W} GPUs in {time.time() - t1:.0f} s, "
             f"allocated {[round(torch.cuda.memory_allocated(d) / 1e9, 1) for d in self.devs]} GB")
+        if getattr(EA, "A8_PF_WOA_FIXED", None):
+            L0 = self.layers[0]
+            if self.lw[0][L0]["AW"].get("A8") is not None and "wo_a" in self.lw[0][L0]["AW"]["A8"]:
+                t_w = time.time()
+                for r, d in enumerate(self.devs):
+                    AW0 = self.lw[r][L0]["AW"]
+                    with torch.cuda.device(d):
+                        for mw in sorted(EA.A8_PF_WOA_FIXED):
+                            o_w = torch.zeros((mw, 64, 512), dtype=torch.bfloat16, device=d)
+                            p_w = torch.zeros((mw,), dtype=torch.int64, device=d)
+                            z_w = torch.empty((mw, 8, 1024), dtype=torch.bfloat16, device=d)
+                            EA._a8().wo_a(AW0["A8"], o_w, p_w, AW0["cos_sin"], z_w)
+                            del o_w, p_w, z_w
+                        torch.cuda.synchronize(d)
+                log(f"engine: warmed ENG_PF_ACT8_WOA_FIXED={sorted(EA.A8_PF_WOA_FIXED)} on {W} GPUs in {time.time() - t_w:.1f} s")
         # ---- KV pools: owned by the worker (serve D2), bound with bind_pools(); tests: make_pools()
         import worker as WK
         self.WK = WK
@@ -3219,8 +3258,16 @@ class Engine:
         ev0 = torch.cuda.Event()
         ev0.record(cur)
         p8s = lw.get("A8sh")
-        if p8s is not None and not (s["moe"] != "raw" or s["R"] > getattr(EA, "DENSE8_MAXR", 32)):
-            p8s = None   # (ENG_C128_DENSE8_ADD sh: decode buckets above DENSE8_MAXR rows and mixed steps only)
+        if p8s is not None:
+            if A8_SH_MINR > 0 and s["R"] < A8_SH_MINR:
+                p8s = None
+            else:
+                a8_dec_minr = getattr(EA, "A8_DEC_MINR", 0)
+                if not EA.DENSE8 and a8_dec_minr > 0:
+                    if not (s["moe"] == "raw" and s["R"] >= a8_dec_minr):
+                        p8s = None
+                elif not (s["moe"] != "raw" or s["R"] > getattr(EA, "DENSE8_MAXR", 32)):
+                    p8s = None   # (ENG_C128_DENSE8_ADD sh: decode buckets above DENSE8_MAXR rows and mixed steps only)
         with torch.cuda.stream(self.side[r]):        # shared expert slice on the side stream (stock rounding points)
             self.side[r].wait_event(ev0)
             if p8s is not None:   # 8-bit arm (act_quant 1x128 + fp8_gemm_nt); swiglu's rounding points unchanged
@@ -3248,7 +3295,10 @@ class Engine:
         if ROUTE_STATS and "rstat" in s and s["moe"] == "raw":   # EC count (= distinct experts while none has > 64 pairs)
             s["rstat"][L, :1].add_(s["counts"][:1])
             s["rstat"][L, 1:].add_(1)
-        x2 = MOE_X2 and gx is not e and Tall <= 1365 and s["moe"] == "raw" and s["R"] >= MOE_X2_MINR   # ENG_MOE_X2 (test)
+        x2 = MOE_X2 and gx is not e and Tall <= 1365 and s["moe"] == "raw" and MOE_X2_MINR <= s["R"] <= MOE_X2_MAXR   # ENG_MOE_X2
+        if r == 0 and L == 0 and s["moe"] == "raw" and s["R"] in (64, 96, 128, 256, 320) and not s.get("_r6_logged"):
+            s["_r6_logged"] = True
+            self.log(f"R6_PATH R={s['R']} Tall={Tall}: x2={x2} g2={MOE_X2_G2} w8g2={MOE_X2_W8G2} agf={'agf_fl' in s} rsl={'rs_lb128' in s} qkv8={EA._a8_dec(lw['AW'], s, 'qkv')} qb8={EA._a8_dec(lw['AW'], s, 'q_b')} woa8={EA._a8_dec(lw['AW'], s, 'wo_a')} wob8={EA._a8_dec(lw['AW'], s, 'wo_b')}")
         if x2:
             xm = self.moe_x2()
             if "x2ctr" not in s:   # queue counters (left zeroed by the kernel); per-32 token scales (slots x 160 floats) in
@@ -3256,12 +3306,21 @@ class Engine:
                 nsl = s["img"].numel() // 10240
                 s["x2asc"] = (s["img"][nsl * 5120: nsl * 5120 + nsl * 640].view(torch.float32) if MOE_X2_ASC == "32"
                               else s["x2ctr"].view(torch.float32))
+                if MOE_X2_W8G2:    # e4m3 H (nsl * 576 B) + per-32 H scales (nsl * 20 f32 = 80 B) inside himg (nsl * 1152 B)
+                    hnsl = s["himg"].numel() // 1152
+                    s["x2hsc"] = s["himg"][hnsl * 576: hnsl * 576 + hnsl * 80].view(torch.float32)
             xm.gather_w8(fall, s["ecs"], s["counts"], s["img"], s["x2asc"], 0)   # e4m3 image in the img buffer's first half
         elif G6 and Tall <= 1365 and s["moe"] == "raw":       # ENG_G6: decode buckets (the range checked bit-identical)
             self.g6().gather6(fall, s["ecs"], s["counts"], s["img"], s["gr"], s["sms"])
         else:
             e.prepr5(fall, s["ecs"], s["counts"], s["img"], s["gr"], s["sms"], s["g5ctr"])
-        if x2:   # ENG_MOE_X2: W4A8 GEMM1 -> moe_v4's f16 H image -> the served gemm2r
+        if x2 and MOE_X2_W8G2:   # R5 full W4A8 decode MoE: W4A8 GEMM1 -> e4m3 H -> W4A8 GEMM2 (with MX_PDL=1)
+            xm.gemm1(lw["w13"], lw["s13"], s["ecs"], s["counts"], s["img"], s["himg"], s["x2ctr"], s["x2asc"], s["x2hsc"], 0)
+            xm.gemm2(lw["w2"], lw["s2"], s["ecs"], s["counts"], s["himg"], s["Y"], s["x2ctr"], s["x2hsc"], 0)
+        elif x2 and MOE_X2_G2:   # R6: W4A8 GEMM1 -> f16 H -> moe_x2 W4A16 GEMM2 (MX_PDL=1, bit-exact to v4.gemm2r)
+            xm.gemm1(lw["w13"], lw["s13"], s["ecs"], s["counts"], s["img"], s["himg"], s["x2ctr"], s["x2asc"], s["x2asc"], 0)
+            xm.gemm2(lw["w2"], lw["s2"], s["ecs"], s["counts"], s["himg"], s["Y"], s["x2ctr"], s["x2asc"], 0)
+        elif x2:   # ENG_MOE_X2: W4A8 GEMM1 -> moe_v4's f16 H image -> the served gemm2r
             xm.gemm1(lw["w13"], lw["s13"], s["ecs"], s["counts"], s["img"], s["himg"], s["x2ctr"], s["x2asc"], s["x2asc"], 0)
             gx.gemm2r(lw["w2"], lw["s2"], s["ecs"], s["t2"], s["counts"], s["himg"], s["Y"], 0)
         elif C1_MOEF and gx is not e and s["R"] <= C1_MOEF_MAXR and s["moe"] == "raw":
@@ -3415,6 +3474,10 @@ class Engine:
                 sys.path.insert(0, p)
             from moe_x2 import moe_x2 as X2
             d = {"X2_W8": "1", "X2_PRE": "0", "X2_ASC": "1" if MOE_X2_ASC == "32" else "0", "X2_FASTEPI": "1", "X2_SLDS": "1"}
+            if MOE_X2_W8G2:
+                d["X2_W8G2"] = "1"
+            if MOE_X2_G2CH:
+                d["X2_G2CH"] = MOE_X2_G2CH
             self._x2 = X2.load(d, build_root=os.environ.get("MOE_X2_BUILD", os.path.join(PHYS, "engine/build/moe_x2")))
         return self._x2
 

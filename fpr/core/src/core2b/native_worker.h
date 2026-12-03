@@ -268,11 +268,13 @@ class NativeWorker final : public IWorker {
   bool lazy_push_ = false;
   // L4 (mixed_async): the native mixed step whose last SYNC + finish are deferred (pend_.c != nullptr from exec_step_ to
   // the drain); drain_mixed_ runs them and writes the results onto the step's handle (pend_.h, the .cc's NwHandle)
-  struct PendingMixed { nd::IMixed2b* mx = nullptr; nd::IMixed2b::Ctx* c = nullptr; void* h = nullptr; };
+  struct PendingMixed { nd::IMixed2b* mx = nullptr; nd::IMixed2b::Ctx* c = nullptr; void* h = nullptr; bool cp_done = false; };
   PendingMixed pend_;
   Status drain_mixed_();
   bool sync_deferrable_(const p0::MixedOp& o, const p0::MixedPlan& P) const;
   bool defer_sync_ = false;           // set by the SYNC handler for the open step
+  bool defer_cp_done_ = false;        // set by wrapped CP_DONE handler when L4 deferred a CP step
+  MixedOpFn cp_done_fn_;              // original CP_DONE handler (invoked after sync in drain_mixed_)
   uint64_t step_pe0_ = 0;             // the Python epoch before the open step's begin
   uint64_t own_gen_hr_ = 0, own_gen_mem_ = 0;   // issue_.gen of HEAD_RESULT / MEM_AFTER_STEP after the worker's own set
   std::atomic<int64_t> n_async_{0};

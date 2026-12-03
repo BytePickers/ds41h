@@ -230,6 +230,9 @@ def setup(drv) -> None:
         E.log(f"mixed_cxx_attn: attn_b not ready ({e}): attn_b stays Python")
         drv._attn_b_ok = False
     drv._attn_n = dict(attn_a=0, attn_a_py=0, attn_b=0, attn_b_py=0)
+    drv._pfa8_ok = False
+    if os.environ.get("ENG_MIXED_CXX_PFA8", "1") == "1":
+        _setup_pfa8(drv)
     if IDXA_STOCK and drv._idxa_ok and os.environ.get("ENG_MIXED_CXX_STOCK_WARM", "1") == "1":
         _stock_kwarm(drv)
     if os.environ.get("ENG_MIXED_CXX_OP_WARM", "1") == "1":
@@ -237,6 +240,87 @@ def setup(drv) -> None:
     if os.environ.get("ENG_MIXED_CXX_FMLA_WARM", "1") == "1":
         _fmla_kwarm(drv)
     E.log(f"mixed_cxx_attn: attention pieces up (attn_dense {kd.__file__}; FprPieceAttnA {C.sizeof(PieceAttnA)} B)")
+
+
+def _setup_pfa8(drv) -> None:
+    """R6e: wire C++ PF_ACT8_DENSE into pieces_attn (qkv / q_b / wo_a / wo_b) + shared DeepGEMM mutex with agrs_pmws."""
+    E, x = drv.eng, drv.x
+    EA = _EA()
+    A8 = EA._a8()
+    if not A8.ENABLED or not hasattr(x, "attn_pfa8_ready") or not x.attn_pfa8_ready():
+        return
+    try:
+        from ds41h import linear as DL
+        t0 = time.time()
+        max_rows = max(int(getattr(E.cfg, "max_mixed_rows", 4416)), 4416)
+        ma = (max_rows + 3) // 4 * 4
+        woa_all = bool(getattr(EA, "A8_PF_WOA", False))
+        woa_fixed = sorted(int(v) for v in getattr(EA, "A8_PF_WOA_FIXED", ()) if int(v) <= max_rows)
+        ue8m0 = int(bool(getattr(DL, "UE8M0", True)))
+        min_m = int(getattr(A8, "MIN_M", 256))
+        # Share one process-wide DeepGEMM mutex with agrs_pmws_c (pm_rs_lt.cpp)
+        try:
+            import agrs_pmws_cabi as APC
+            ext_pm = APC.ext()
+            if hasattr(ext_pm, "cabi_set_dg_lock"):
+                lp, up = x.attn_dg_lock_ptrs()
+                ext_pm.cabi_set_dg_lock(lp, up)
+                E.log("mixed_cxx_attn: R6e shared process-wide DeepGEMM mutex with agrs_pmws_c")
+        except Exception as e:
+            E.log(f"mixed_cxx_attn: R6e dg lock share skipped ({e})")
+        n_reg = 0
+        for r, d in enumerate(E.devs):
+            dev = torch.device(d)
+            with torch.cuda.device(dev), torch.cuda.stream(E.streams[r]):
+                oq = torch.empty(8 * max_rows * 4096, dtype=torch.uint8, device=dev)
+                osc = torch.empty(8 * 32 * ma, dtype=torch.float32, device=dev)
+                xq = oq[: max_rows * 8192]
+                xs = osc[: 64 * ma]
+                x.attn_init_pfa8(r, dev.index, max_rows, min_m, ue8m0, woa_all, woa_fixed, xq, xs, oq, osc)
+                for L in E.layers:
+                    if not (A8.ALL_LAYERS or L <= 20):
+                        continue
+                    AW = E.lw[r][L].get("AW") or {}
+                    P8 = AW.get("A8")
+                    if not P8:
+                        continue
+                    fq = P8.get("qkv")
+                    fb = P8.get("q_b")
+                    fa = P8.get("wo_a")
+                    fo = P8.get("wo_b")
+                    if not A8.ALL_LAYERS and L == 20:
+                        fb = fa = fo = None
+                    x.attn_register_pfa8(
+                        r, L,
+                        fq.w if fq is not None else None, fq.ws if fq is not None else None, int(fq.kp) if fq is not None else 0,
+                        fb.w if fb is not None else None, fb.ws if fb is not None else None, int(fb.kp) if fb is not None else 0,
+                        fa[0] if fa is not None else None, fa[1] if fa is not None else None,
+                        fo.w if fo is not None else None, fo.ws if fo is not None else None, int(fo.kp) if fo is not None else 0,
+                    )
+                    n_reg += 1
+        if n_reg == 0:
+            return
+        # Pre-warm DeepGEMM kernels across every 64-row M step on all devices (block_m in {64,128} so every integer M hits a pre-loaded CUfunction)
+        ms_gemm = list(range(min_m, max_rows + 1, 64))
+        if max_rows not in ms_gemm:
+            ms_gemm.append(max_rows)
+        ms_woa = ms_gemm if woa_all else woa_fixed
+        L0 = E.layers[0]
+        for r, d in enumerate(E.devs):
+            dev = torch.device(d)
+            cs0 = E.lw[r][L0]["AW"]["cos_sin"]
+            with torch.cuda.device(dev), torch.cuda.stream(E.streams[r]):
+                x.attn_warm_pfa8(r, dev.index, L0, ms_gemm, ms_woa, cs0)
+            torch.cuda.synchronize(dev)
+            with torch.cuda.device(dev):
+                torch.cuda.empty_cache()
+        x.attn_enable_pfa8(True)
+        drv._pfa8_ok = True
+        E.log(f"mixed_cxx_attn: R6e C++ PF_ACT8_DENSE up ({n_reg} rank-layers, max_rows={max_rows}, "
+              f"min_m={min_m}, woa_all={woa_all}, woa_fixed={woa_fixed}, warmed {len(ms_gemm)} gemm / {len(ms_woa)} woa M steps in {time.time() - t0:.2f} s)")
+    except Exception as e:
+        E.log(f"mixed_cxx_attn: R6e C++ PF_ACT8_DENSE setup failed ({e}): staying BF16/Python")
+        drv._pfa8_ok = False
 
 
 def _fmla_kwarm(drv) -> None:
@@ -437,12 +521,12 @@ def step_params(drv, r, s, sp) -> None:
             drv.x.attn_clear_idxa_step(r)
 
 
-def _attn_a_why(EA, W, ws, R) -> str:
+def _attn_a_why(EA, W, ws, R, pfa8_ok: bool = False) -> str:
     """attn.attn_a's branches: "" only for the plain mixed branch (torch.mm + norm_rope2); else why not."""
     d8 = W.get("A8c")
     if d8 is not None and "qkv" in d8 and EA.d8_rows(ws):
         return "DENSE8_ADD qkv rows"                    # ENG_C128_DENSE8_ADD qkv
-    if EA._a8_rows(W, ws, "qkv") is not None:
+    if not pfa8_ok and EA._a8_rows(W, ws, "qkv") is not None:
         return "PF_ACT8_DENSE qkv rows"                 # ENG_PF_ACT8_DENSE
     pk = W.get("pk8")
     if ws.get("pf_ab") is None and pk is not None and "wqkv_a" in pk and R <= 32 and ws.get("valid") is not None:
@@ -450,8 +534,8 @@ def _attn_a_why(EA, W, ws, R) -> str:
     return ""
 
 
-def _attn_a_eligible(EA, W, ws, R) -> bool:
-    return not _attn_a_why(EA, W, ws, R)
+def _attn_a_eligible(EA, W, ws, R, pfa8_ok: bool = False) -> bool:
+    return not _attn_a_why(EA, W, ws, R, pfa8_ok=pfa8_ok)
 
 
 
@@ -548,7 +632,7 @@ def piece_attn_a(drv, r, s, L) -> bool:
     E = drv.eng
     EA = _EA()
     AW, ws = E.lw[r][L]["AW"], s["ws"]
-    if not _attn_a_eligible(EA, AW, ws, int(ws["R"])):
+    if not _attn_a_eligible(EA, AW, ws, int(ws["R"]), pfa8_ok=getattr(drv, "_pfa8_ok", False)):
         drv._attn_n["attn_a_py"] += 1
         return False
     cache = s.setdefault("_cxx", {})
@@ -615,6 +699,8 @@ def _attn_b_why(drv, EA, W, ws, s, c, R, spans: bool = True, static: bool = Fals
     # handle time, which refuses a handle a step must not take; ensure only skips them)
     if not static and d8 is not None and "q_b" in d8 and EA.d8_rows(ws):
         return "DENSE8_ADD q_b rows"                    # DENSE8_ADD qb
+    if not static and not getattr(drv, "_pfa8_ok", False) and (EA._a8_rows(W, ws, "q_b") is not None or EA._a8_rows(W, ws, "wo_b") is not None):
+        return "PF_ACT8_DENSE attn_b rows"              # ENG_PF_ACT8_DENSE
     if _qdq(drv, EA, W, R) and not (spans and d8 is None and getattr(drv, "_attn_b_dq_ok", False)):
         return (f"QB_DQ q_b (R {R}: spans {spans}, DENSE8 {d8 is not None}, "
                 f"attn_b_dq_ok {getattr(drv, '_attn_b_dq_ok', False)})")
@@ -980,7 +1066,7 @@ def handle_attn_a(drv, r, s, L) -> int:
         return -1
     E = drv.eng
     AW, ws = E.lw[r][L]["AW"], s["ws"]
-    why = _attn_a_why(_EA(), AW, ws, int(ws["R"]))
+    why = _attn_a_why(_EA(), AW, ws, int(ws["R"]), pfa8_ok=getattr(drv, "_pfa8_ok", False))
     if why:
         return _why(drv, "attn_a", why, r, L)
     cache = s.setdefault("_cxx", {})

@@ -38,6 +38,7 @@ struct SReq {                         // serve/scheduler.py Request (rid / promp
   std::vector<std::pair<int32_t, std::pair<Rid, int32_t>>> cp_shadows;   // helper rank -> (shadow key, shadow uid), insertion order
   std::vector<std::tuple<int32_t, int64_t, int64_t>> cp_prev_subs;
   int64_t n_preempt = 0, n_migrate = 0, inflight = 0;
+  int32_t pending_migrate_dst = -1;   // async hold-and-migrate: >=0 explicit dst, -2 any best dst, -1 none
   bool first_pending = false;
   int32_t uid = -1;
   int64_t hit_tokens_total = 0, copied_tokens_total = 0;
@@ -167,6 +168,8 @@ class RankScheduler : public IScheduler {
   void unschedule(StepPlan& plan, const Rid& rid);
   void preempt(SReq& q, StepPlan& plan);
   bool move(SReq& q, StepPlan& plan, int64_t& budget, int exclude, int dst = -1);
+  bool request_move_(SReq& q, StepPlan& plan, int64_t& budget, int exclude, int dst = -1);
+  void drain_pending_migrations_(StepPlan& plan, int64_t& budget);
   // SchedConfig.bucket_aware
   std::vector<int64_t> buckets_() const;
   static int64_t bucket_of_(int64_t n, const std::vector<int64_t>& B);

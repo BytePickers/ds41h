@@ -23,6 +23,7 @@ class NdMixedIssue final : public IMixedIssue {
   NdMixedIssue();
   // an owner's issue function for one op kind (replaces any earlier one)
   void set(p0::MixedOpKind k, MixedOpFn fn) { fn_[(int)k] = std::move(fn); ++gen_[(int)k]; }
+  const MixedOpFn& get(p0::MixedOpKind k) const { return fn_[(int)k]; }
   // (L4) bumped by every set(): NativeWorker checks that no owner replaced its no-op HEAD_RESULT / MEM_AFTER_STEP
   uint64_t gen(p0::MixedOpKind k) const { return gen_[(int)k]; }
   // an owner's phase-1 hook ("" = OK): after the real build (add_prepare) or on the plan-only plan (add_prepare_plan)

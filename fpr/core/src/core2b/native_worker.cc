@@ -318,6 +318,7 @@ Status NativeWorker::mixed_step_(nd::IMixed2b* mx, const StepInput& in, const st
   pushed_c_ = nullptr;
   step_pe0_ = py_epoch_();             // L4: a step that runs Python from here on keeps its sync
   defer_sync_ = false;
+  defer_cp_done_ = false;
   Status s = mx->begin(in.batches, cts, host, &c, &e);
   tick_("mixed.begin (incl. push_state)", us_since(tb0));
   if (s == Status::BAD_ARG) {         // refused, nothing done
@@ -751,6 +752,17 @@ void NativeWorker::set_mixed_exec(const p0::MixedSnap& snap, MixedEnsureFn ensur
   });
   owners_ = register_mixed_owners(reg);
   if (!owners_.empty()) std::fprintf(stderr, "core2b beta0b: mixed owners: %s\n", owners_.c_str());
+  // Wrap CP_DONE so L4 deferred sync can also overlap CP steps: run CP_DONE right after sync in drain_mixed_().
+  cp_done_fn_ = issue_.get(K::CP_DONE);
+  if (cp_done_fn_) {
+    issue_.set(K::CP_DONE, [this](const p0::MixedOp& o, const p0::MixedPlan& P, std::string* err) {
+      if (defer_sync_) {
+        defer_cp_done_ = true;
+        return Status::OK;
+      }
+      return cp_done_fn_(o, P, err);
+    });
+  }
 }
 
 Status NativeWorker::exec_step_(nd::IMixed2b* mx, nd::IMixed2b::Ctx* c, std::vector<StepResult>* out, bool* native) {
@@ -824,7 +836,8 @@ Status NativeWorker::exec_step_(nd::IMixed2b* mx, nd::IMixed2b::Ctx* c, std::vec
   std::string e;
   if (defer_sync_) {                  // L4: the SYNC handler skipped the step's last sync: finish at the drain
     defer_sync_ = false;
-    pend_.mx = mx, pend_.c = c, pend_.h = nullptr;   // dispatch_ attaches the step's handle
+    pend_.mx = mx, pend_.c = c, pend_.h = nullptr, pend_.cp_done = defer_cp_done_;   // dispatch_ attaches the step's handle
+    defer_cp_done_ = false;
   } else if (mx->finish(c, out, &e) != Status::OK) {
     err_ = "beta0b finish: " + e;
     return Status::INTERNAL;
@@ -925,7 +938,8 @@ void NativeWorker::set_mixed_driver(const std::string& driver_so, MoeVariantFn m
     if (sp_i_ >= variants_.size()) { *err = "no segment for set_step"; return Status::INTERNAL; }
     const p0::VidxOut& V = o.role == 'T' ? P.vT : P.vA;
     for (int r = 0; r < snap_.W; ++r) {
-      const DrvStepParams sp = step_params(o.role == 'T', V.vcount, variants_[sp_i_][(size_t)r]);
+      const int32_t agce_nv = r < (int)V.nv.size() ? (V.nv[(size_t)r] + 1) : 0;
+      const DrvStepParams sp = step_params(o.role == 'T', V.vcount, variants_[sp_i_][(size_t)r], agce_nv);
       if (drv_.set_step_params(r, sp) != 0) { *err = "set_step_params rank " + std::to_string(r); return Status::INTERNAL; }
     }
     ++sp_i_;
@@ -1220,12 +1234,19 @@ std::map<std::string, int64_t> NativeWorker::mixed_refusals() const {
 // own no-op HEAD_RESULT / MEM_AFTER_STEP (no owner replaced them). CP steps (CP_DONE after the sync) stay synchronous.
 bool NativeWorker::sync_deferrable_(const p0::MixedOp& o, const p0::MixedPlan& P) const {
   using K = p0::MixedOpKind;
+  static const bool allow_cp = [] {
+    const char* v = std::getenv("PHYS_CXX_MIXED_ASYNC_CP");
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  }();
   const p0::MixedOp* b = P.ops.data();
   const p0::MixedOp* e = b + P.ops.size();
   if (&o < b || &o >= e) return false;   // not the plan's own op (a copy): keep the sync
   if (issue_.gen(K::HEAD_RESULT) != own_gen_hr_ || issue_.gen(K::MEM_AFTER_STEP) != own_gen_mem_) return false;
-  for (const p0::MixedOp* q = &o + 1; q < e; ++q)
-    if (!NdMixedIssue::host_only(q->kind) && q->kind != K::HEAD_RESULT && q->kind != K::MEM_AFTER_STEP) return false;
+  for (const p0::MixedOp* q = &o + 1; q < e; ++q) {
+    if (NdMixedIssue::host_only(q->kind) || q->kind == K::HEAD_RESULT || q->kind == K::MEM_AFTER_STEP) continue;
+    if (allow_cp && cp_done_fn_ && q->kind == K::CP_DONE) continue;
+    return false;
+  }
   return true;
 }
 
@@ -1322,6 +1343,15 @@ Status NativeWorker::drain_mixed_() {
   if (p.mx->sync(p.c, &e) != Status::OK) {
     err_ = "L4 deferred sync: " + e;
     return Status::INTERNAL;
+  }
+  if (p.cp_done && cp_done_fn_) {
+    p0::MixedOp dummy_op{};
+    dummy_op.kind = p0::MixedOpKind::CP_DONE;
+    p0::MixedPlan dummy_plan{};
+    if (cp_done_fn_(dummy_op, dummy_plan, &e) != Status::OK) {
+      err_ = "L4 deferred cp_done: " + e;
+      return Status::INTERNAL;
+    }
   }
   tick_("mixed.drain sync (L4)", us_since(t0));
   if (p.mx->finish(p.c, hh != nullptr ? &hh->results : &scratch, &e) != Status::OK) {

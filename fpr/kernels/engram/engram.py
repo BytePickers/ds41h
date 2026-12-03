@@ -727,8 +727,10 @@ class EngramPhys:
     else cuBLAS bf16 on the exact dequant (bf16 copy: 315 MB per layer; prefill)."""
 
     def __init__(self, device, max_rows: int = 512, max_seqs: int = 160, n_state_slots: int = 4096, model_dir: str = MODEL,
-                 tables: dict | None = None, weights: dict | None = None, w8_max_rows: int = 256, bf16_copy: bool = True,
+                 tables: dict | None = None, weights: dict | None = None, w8_max_rows: int | None = None, bf16_copy: bool = True,
                  register: bool = True):
+        if w8_max_rows is None:
+            w8_max_rows = int(os.environ.get("FPR_ENGRAM_W8_MAX_ROWS", "128"))
         self.dev = torch.device(device)
         with torch.cuda.device(self.dev):
             self._init(model_dir, tables, weights, w8_max_rows, bf16_copy, register, max_rows, max_seqs, n_state_slots)

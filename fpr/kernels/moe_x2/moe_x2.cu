@@ -1459,6 +1459,98 @@ __global__ void __launch_bounds__(256) k_gather_w8(const __nv_bfloat16* __restri
     if (lane == 0) ecs[lo].inv[n] = tok >= 0 ? (X2_ASC ? 1.f : st) : 0.f;
   }
 }
+
+// R6j: 2-stage bit-exact W4A8 gather (X2_ASC=0):
+//  1) k_quant_tok quantizes each unique token ONCE (1 pass over BF16 x, 160 threads = 1 per 32-block -> [T, 5120] e4m3 + [T] scales in L2)
+//  2) k_gather_q8 performs 100% coalesced 128-B cache-line swizzled stores from L2-resident qtok into img (4 slabs/warp, 8 threads/128B row)
+__global__ void __launch_bounds__(160) k_quant_tok(const __nv_bfloat16* __restrict__ x, char* __restrict__ qtok,
+                                                   float* __restrict__ stok) {
+  __shared__ float wam[5];
+  const int tok = blockIdx.x;
+  const int b = threadIdx.x;  // 0..159 (32-element block)
+  const int lane = b & 31, wid = b >> 5;
+  const uint4* src = (const uint4*)(x + (size_t)tok * D + 32 * b);
+  float v[32];
+  float am = 0.f;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const uint4 u = src[q];
+    const unsigned uu[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float f0 = __uint_as_float(uu[e] << 16);
+      const float f1 = __uint_as_float(uu[e] & 0xffff0000u);
+      v[8 * q + 2 * e] = f0;
+      v[8 * q + 2 * e + 1] = f1;
+      am = fmaxf(am, fabsf(f0));
+      am = fmaxf(am, fabsf(f1));
+    }
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(~0u, am, o));
+  if (lane == 0) wam[wid] = am;
+  __syncthreads();
+  const float tam = fmaxf(fmaxf(fmaxf(wam[0], wam[1]), fmaxf(wam[2], wam[3])), wam[4]);
+  const float st = aq::exp2i(aq::scale_exp(tam));
+  const float is = 1.0f / st;
+  unsigned o[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    unsigned wv = 0;
+#pragma unroll
+    for (int e = 0; e < 4; e += 2) {
+      const int L0 = 4 * q + e, L1 = L0 + 1;
+      const int p0 = L0 < 16 ? 2 * L0 : 2 * (L0 - 16) + 1, p1 = L1 < 16 ? 2 * L1 : 2 * (L1 - 16) + 1;
+      const __nv_fp8x2_storage_t pr =
+          __nv_cvt_float2_to_fp8x2(make_float2(v[p0] * is, v[p1] * is), __NV_SATFINITE, __NV_E4M3);
+      wv |= (unsigned)pr << (8 * e);
+    }
+    o[q] = wv;
+  }
+  uint4* dst = (uint4*)(qtok + (size_t)tok * D + 32 * b);
+  dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+  dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+  if (b == 0) stok[tok] = st;
+}
+
+__global__ void __launch_bounds__(256) k_gather_q8(const char* __restrict__ qtok, const float* __restrict__ stok,
+                                                   EC* __restrict__ ecs, const int* __restrict__ counts,
+                                                   char* __restrict__ img) {
+  __shared__ int sbase[MAXEC + 1];
+  const int nec = counts[0], S = counts[3] / (80 * 128);
+  for (int i = threadIdx.x; i < nec; i += blockDim.x) sbase[i] = (int)(ecs[i].img_off / (80 * 128));
+  if (threadIdx.x == 0) sbase[nec] = S;
+  __syncthreads();
+  const int lane = threadIdx.x & 31, wpb = blockDim.x >> 5;
+  const int w4 = lane >> 3, c8 = lane & 7;
+  for (int j = blockIdx.x * wpb + (threadIdx.x >> 5); j < S; j += gridDim.x * wpb) {
+    int lo = 0, hi = nec - 1;
+    while (lo < hi) {
+      const int mid = (lo + hi + 1) >> 1;
+      if (sbase[mid] <= j) lo = mid; else hi = mid - 1;
+    }
+    const int n = j - sbase[lo], np = sbase[lo + 1] - sbase[lo], tok = ecs[lo].tok[n];
+    if (lane == 0) ecs[lo].inv[n] = (tok >= 0) ? stok[tok] : 0.f;
+    const size_t dst_row = (size_t)(n >> 3) * 1024 + (size_t)(n & 7) * 128 + (size_t)c8 * 16;
+    char* dbase = img + (size_t)sbase[lo] * D + dst_row;
+    const size_t slab_stride = (size_t)np * 128;
+    if (tok >= 0) {
+      const int src_c = c8 ^ (n & 7);
+      const char* qrow = qtok + (size_t)tok * D + (size_t)src_c * 16;
+#pragma unroll
+      for (int sl = 0; sl < 40; sl += 4) {
+        const int s = sl + w4;
+        *(uint4*)(dbase + (size_t)s * slab_stride) = __ldg((const uint4*)(qrow + (size_t)s * 128));
+      }
+    } else {
+      const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int sl = 0; sl < 40; sl += 4) {
+        *(uint4*)(dbase + (size_t)(sl + w4) * slab_stride) = zero;
+      }
+    }
+  }
+}
 }  // namespace mx
 
 // ================================================================================================ host
@@ -1563,7 +1655,21 @@ void gather_w8(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::
   const c10::cuda::CUDAGuard dg(x.device());
   int sms = 0;
   cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, x.get_device());
-  k_gather_w8<<<grid > 0 ? (int)grid : 2 * sms, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int64_t T = x.size(0);
+  const int64_t img_bytes = img8.numel() * img8.element_size();
+  const int64_t qoff = ((img_bytes / 2) + 127) & ~127LL;
+  const int64_t soff = qoff + (((T * D) + 127) & ~127LL);
+  if (!X2_ASC && T > 0 && soff + T * (int64_t)sizeof(float) <= img_bytes) {
+    char* qtok = (char*)img8.data_ptr() + qoff;
+    float* stok = (float*)((char*)img8.data_ptr() + soff);
+    k_quant_tok<<<(int)T, 160, 0, stream>>>((const __nv_bfloat16*)x.data_ptr(), qtok, stok);
+    k_gather_q8<<<grid > 0 ? (int)grid : 4 * sms, 256, 0, stream>>>(
+        qtok, stok, (EC*)ecs.data_ptr(), counts.data_ptr<int>(), (char*)img8.data_ptr());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  k_gather_w8<<<grid > 0 ? (int)grid : 2 * sms, 256, 0, stream>>>(
       (const __nv_bfloat16*)x.data_ptr(), (EC*)ecs.data_ptr(), counts.data_ptr<int>(), (char*)img8.data_ptr(),
       X2_ASC ? asc.data_ptr<float>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

@@ -44,6 +44,7 @@ else
   export FPR_WARM=1 FPR_WARM_URL=https://127.0.0.1:$PORT FPR_WARM_CACERT=$TLS_DIR/ca.pem FPR_WARM_AUTH=$AUTH_CONFIG
 fi
 # shellcheck disable=SC1090
+export FPR_CONFIG
 source "$FPR_CONFIG"
 if [ "$NATIVE_FE" = cxx ]; then
   # vLLM's external-frontend seam: Python keeps the sockets and the handshake, the binary serves HTTP / TLS / keys.

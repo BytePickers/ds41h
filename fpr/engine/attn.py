@@ -37,13 +37,35 @@ def workspace(R: int, dev) -> dict:
     return AH._workspace(R, dev)
 
 
+A8_DEC_MINR = int(os.environ.get("ENG_A8_DEC_MINR", "0"))   # R5: decode buckets >= this R use AW["A8"] DeepGEMM FP8 (0 = off)
+A8_DEC_QKV_MINR = int(os.environ.get("ENG_A8_DEC_QKV_MINR", "512"))   # R6: BF16 qkv beats FP8 at all decode R <= 320 (9-14 us vs 19-36 us)
+A8_DEC_QB_MINR = int(os.environ.get("ENG_A8_DEC_QB_MINR", "144"))   # R6: fused w8_qb wins at R <= 128; FP8+rope crushes w8_qb at R >= 144 (33-47 vs 51-77 us)
+A8_PF_WOA = os.environ.get("ENG_PF_ACT8_WOA_PREFILL", "0") == "1"   # R5d: avoid fp8_einsum per-M JIT stalls on dynamic prefill M
+A8_PF_WOA_FIXED = frozenset(int(x) for x in os.environ.get("ENG_PF_ACT8_WOA_FIXED", "").split(",") if x.strip())   # R6: pre-warmed fixed prefill chunks (e.g. 2048,4096,6144)
+
+
 def _a8_rows(W: dict, ws: dict, which: str):
     """ENG_PF_ACT8_DENSE (lossy opt-in): the bucket-A prefill rows [a, b) when the layer's 8-bit GEMM applies."""
     ab = ws.get("pf_ab")
-    if ab is None or W.get("A8") is None or torch.cuda.is_current_stream_capturing():
+    a8 = W.get("A8")
+    if ab is None or a8 is None or which not in a8 or torch.cuda.is_current_stream_capturing():
         return None
     a, b = ab
-    return ab if _a8().applies(W["L"], which, b - a) else None
+    n_rows = b - a
+    if which == "wo_a" and not A8_PF_WOA and n_rows not in A8_PF_WOA_FIXED:
+        return None
+    return ab if _a8().applies(W["L"], which, n_rows) else None
+
+
+def _a8_dec(W: dict, ws: dict, which: str) -> bool:
+    if not (A8_DEC_MINR > 0 and ws.get("pf_ab") is None and ws["R"] >= A8_DEC_MINR and W.get("A8") is not None
+            and which in W["A8"]):
+        return False
+    if which == "qkv" and ws["R"] < A8_DEC_QKV_MINR:
+        return False
+    if which == "q_b" and ws["R"] < A8_DEC_QB_MINR:
+        return False
+    return True
 
 
 def attn_a(W: dict, ws: dict, a_rows: torch.Tensor, pos: torch.Tensor) -> None:
@@ -52,6 +74,8 @@ def attn_a(W: dict, ws: dict, a_rows: torch.Tensor, pos: torch.Tensor) -> None:
     d8 = W.get("A8c")
     if d8 is not None and "qkv" in d8 and d8_rows(ws):   # ENG_C128_DENSE8_ADD qkv: every row of the call on the 8-bit arm
         _a8().qkv(d8, a_rows, ws["qakv"])
+    elif _a8_dec(W, ws, "qkv"):
+        _a8().qkv(W["A8"], a_rows, ws["qakv"])
     elif ab is not None:          # prefill rows: production's W8A8 q_a | wkv; the other rows 16-bit as below
         a, b = ab
         R = ws["R"]
@@ -259,6 +283,33 @@ def attn_b_insert(W: dict, c: dict, ws: dict, pos: torch.Tensor, insert: bool = 
     if d8 is not None and "q_b" in d8 and d8_rows(ws):   # ENG_C128_DENSE8_ADD qb: 8-bit q_b, then RoPE(q) + window insert
         _a8().q_b(d8, ws["qr"], ws["q"].view(R, 32768))
         kd.rope_q_insert(q3, ws["kv"], pos, W["cos_sin"], c["own_slot"], c["sbuf"], c["stride"], SWA_SHIFT, bool(insert))
+    elif _a8_dec(W, ws, "q_b"):
+        _a8().q_b(W["A8"], ws["qr"], ws["q"].view(R, 32768))
+        kd.rope_q_insert(q3, ws["kv"], pos, W["cos_sin"], c["own_slot"], c["sbuf"], c["stride"], SWA_SHIFT, bool(insert))
+    elif _a8_rows(W, ws, "q_b") is not None:
+        a, b = _a8_rows(W, ws, "q_b")
+        qf = ws["q"].view(R, 32768)
+        if a > 0 or b < R:
+            if W.get("wq_b16") is not None:
+                if a > 0:
+                    torch.mm(ws["qr"][:a], W["wq_b16"].t(), out=qf[:a])
+                if b < R:
+                    torch.mm(ws["qr"][b:], W["wq_b16"].t(), out=qf[b:])
+            elif QB_DQ and w8 is not None and "wq_b_dq" in w8:
+                dq = w8["wq_b_dq"]
+                w = dq.weight()
+                if a > 0:
+                    torch.mm(ws["qr"][:a], w.t(), out=qf[:a])
+                if b < R:
+                    torch.mm(ws["qr"][b:], w.t(), out=qf[b:])
+                dq.done()
+            else:
+                if a > 0:
+                    torch.mm(ws["qr"][:a], W["wq_b"].t(), out=qf[:a])
+                if b < R:
+                    torch.mm(ws["qr"][b:], W["wq_b"].t(), out=qf[b:])
+        _a8().q_b(W["A8"], ws["qr"][a:b], qf[a:b])
+        kd.rope_q_insert(q3, ws["kv"], pos, W["cos_sin"], c["own_slot"], c["sbuf"], c["stride"], SWA_SHIFT, bool(insert))
     elif W.get("wq_b16") is not None and ((QB16 and R >= 256 and not capt) or (QB16D and R > 128 and ws.get("pf_ab") is None)):
         ab = _a8_rows(W, ws, "q_b")
         qf = ws["q"].view(R, 32768)
@@ -338,15 +389,45 @@ def attn_b_attend(W: dict, c: dict, ws: dict, pos: torch.Tensor, pf=None) -> tor
                                extra_indices_in_kvcache=c["ti"] if comp else None,
                                extra_topk_length=c["tl"] if comp else None, out=ws["o"])
     d8 = W.get("A8c")   # ENG_C128_DENSE8 (the layer's folded wo_a / wo_b); its wo_a quant applies the inverse RoPE itself
-    if d8 is None and not (C128A and pf is None and comp and ws.get("c128a") and ws.get("pf_ab") is None):
-        kd.inv_rope(ws["o"].view(R, 64, 512), pos, W["cos_sin"])
+    use_a8_woa_dec = _a8_dec(W, ws, "wo_a")
+    ab_woa = None if use_a8_woa_dec else _a8_rows(W, ws, "wo_a")
+    if d8 is None and not use_a8_woa_dec and not (C128A and pf is None and comp and ws.get("c128a") and ws.get("pf_ab") is None):
+        if ab_woa is not None:
+            a, b = ab_woa
+            if a > 0:
+                kd.inv_rope(ws["o"][:a].view(a, 64, 512), pos[:a], W["cos_sin"])
+            if b < R:
+                kd.inv_rope(ws["o"][b:].view(R - b, 64, 512), pos[b:], W["cos_sin"])
+        else:
+            kd.inv_rope(ws["o"].view(R, 64, 512), pos, W["cos_sin"])
     o3 = ws["o"].view(R, 64, 512)
     if d8 is not None:
         _a8().wo_a(d8, o3, pos, W["cos_sin"], ws["z"].view(R, 8, 1024))
         _a8().wo_b(d8, ws["z"], ws["y"])
     elif full:
-        w8["wo_a"](ws["o"].view(R, 32768), ws["z"])
-        w8["wo_b"](ws["z"], ws["y"])
+        if use_a8_woa_dec:
+            _a8().wo_a(W["A8"], o3, pos, W["cos_sin"], ws["z"].view(R, 8, 1024))
+        elif ab_woa is not None:
+            a, b = ab_woa
+            if a > 0:
+                w8["wo_a"](ws["o"][:a].view(a, 32768), ws["z"][:a])
+            _a8().wo_a(W["A8"], o3[a:b], pos[a:b], W["cos_sin"], ws["z"][a:b].view(b - a, 8, 1024))
+            if b < R:
+                w8["wo_a"](ws["o"][b:].view(R - b, 32768), ws["z"][b:])
+        else:
+            w8["wo_a"](ws["o"].view(R, 32768), ws["z"])
+        ab = _a8_rows(W, ws, "wo_b")
+        if _a8_dec(W, ws, "wo_b"):
+            _a8().wo_b(W["A8"], ws["z"], ws["y"])
+        elif ab is not None:
+            a, b = ab
+            if a > 0:
+                w8["wo_b"](ws["z"][:a], ws["y"][:a])
+            _a8().wo_b(W["A8"], ws["z"][a:b], ws["y"][a:b])
+            if b < R:
+                w8["wo_b"](ws["z"][b:], ws["y"][b:])
+        else:
+            w8["wo_b"](ws["z"], ws["y"])
     elif pf is None and ws.get("pf_ab") is None and "pk8" in W and R <= 32:
         if not skw8_dense(W, "wo_a", ws["o"].view(R, 32768), ws["z"], R, 1024, 4096, valid=ws.get("valid")):
             torch.bmm(o3.view(R, 8, 4096).transpose(0, 1), W["wo_aT"], out=ws["z"].view(R, 8, 1024).transpose(0, 1))

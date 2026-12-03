@@ -23,9 +23,11 @@
 #include <vector>
 #include "pieces.h"
 #include "driver_api.h"
+#include "mixed_plan.h"
 
 namespace {
 constexpr int W = 4;
+constexpr int kAgceRing = 64;    // power-of-2 event ring (>= 40 layers): prevents host spin_until stalls when ranks diverge
 struct Rank {
   cudaEvent_t ev = nullptr;      // main -> side handoff inside a boundary
   cudaEvent_t mix = nullptr;     // the boundary's side-stream mixes done (= Python's s["mix_ev"])
@@ -33,8 +35,8 @@ struct Rank {
   int dev = -1;
   cudaEvent_t ev_f = nullptr;    // AGCE: "f ready" (router) / "route rows ready" (ag), main -> the 4 copy streams
   cudaEvent_t ev_r = nullptr;
-  cudaEvent_t done[W][2] = {};   // AGCE: this rank's copies to receiver q done, a 2-slot ring by CE count (recorded on
-                                 // cs[q], device of this rank)
+  cudaEvent_t done[W][kAgceRing] = {};   // AGCE: this rank's copies to receiver q done, ring by CE count (recorded on
+                                         // cs[q], device of this rank)
   int64_t ce_n = 0;              // AGCE: CE all-gathers this rank issued (every rank issues the same ones)
   int64_t seen[W] = {};          // AGCE, receiver side: per sender, the CE count whose done event this rank waited last
   cudaStream_t main = nullptr;   // stage 1d: the rank stream (FPR_K_JOIN / FPR_K_AGCE_JOIN)
@@ -152,7 +154,7 @@ int agce_join_c(int r, cudaStream_t stream) {
   for (int q = 0; q < W; ++q) {
     if (k.seen[q] >= n) continue;
     if (int e = spin_until([&] { return g_rec[q][r].load(std::memory_order_acquire) >= n; })) return e;
-    if (int e = ck(cudaStreamWaitEvent(stream, g_rank[q].done[r][n & 1], 0))) return e;
+    if (int e = ck(cudaStreamWaitEvent(stream, g_rank[q].done[r][n & (kAgceRing - 1)], 0))) return e;
     k.seen[q] = n;
     g_cons[q][r].store(n, std::memory_order_release);
   }
@@ -235,7 +237,7 @@ void init_rank(int r, int device) {
   if (!k.ev_f) C10_CUDA_CHECK(cudaEventCreateWithFlags(&k.ev_f, cudaEventDisableTiming));
   if (!k.ev_r) C10_CUDA_CHECK(cudaEventCreateWithFlags(&k.ev_r, cudaEventDisableTiming));
   for (int q = 0; q < W; ++q)
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < kAgceRing; ++j)
       if (!k.done[q][j]) C10_CUDA_CHECK(cudaEventCreateWithFlags(&k.done[q][j], cudaEventDisableTiming));
   auto it = g_tab.find("mhcf");
   if (it != g_tab.end()) {
@@ -330,6 +332,14 @@ py::dict live_handles() {
   return d;
 }
 
+inline bool agce_varlen_on() {
+  static const bool v = [] {
+    const char* e = std::getenv("FPR_AGCE_VARLEN");
+    return !(e != nullptr && std::strcmp(e, "0") == 0);
+  }();
+  return v;
+}
+
 // agrs_engine.p_router (AGCE f copies) + Engine.p_router (prod, router_pack3): see pieces.h
 int router(int r, int64_t h, int ce) {
   const FprPieceRouter* p = get_piece(g_router, h, "router");
@@ -338,10 +348,17 @@ int router(int r, int64_t h, int ce) {
   int rc;
   if (ce) {
     if (!p->ce_ok) return FPR_E_ARG;
-    if ((rc = ck(cudaEventRecord(k.ev_f, p->main)))) return rc;
-    for (int q = 0; q < W; ++q) {
-      if ((rc = ck(cudaStreamWaitEvent(p->cs[q], k.ev_f, 0)))) return rc;
-      if ((rc = ck(cudaMemcpyAsync(p->gf_dst[q], p->f_src, (size_t)p->nb_f, cudaMemcpyDeviceToDevice, p->cs[q])))) return rc;
+    size_t nb_f = (size_t)p->nb_f;
+    if (agce_varlen_on() && g_sp[r].agce_nv > 0) {
+      const int32_t nv = g_sp[r].agce_nv - 1;
+      if (nv >= 0 && nv < p->R) nb_f = (size_t)nv * (size_t)p->D * 2;
+    }
+    if (nb_f > 0) {
+      if ((rc = ck(cudaEventRecord(k.ev_f, p->main)))) return rc;
+      for (int q = 0; q < W; ++q) {
+        if ((rc = ck(cudaStreamWaitEvent(p->cs[q], k.ev_f, 0)))) return rc;
+        if ((rc = ck(cudaMemcpyAsync(p->gf_dst[q], p->f_src, nb_f, cudaMemcpyDeviceToDevice, p->cs[q])))) return rc;
+      }
     }
   }
   {
@@ -363,12 +380,18 @@ int ag(int r, int64_t h, int ce) {
   if (ce) {
     if (!p->ce_ok) return FPR_E_ARG;
     const int64_t n = ++k.ce_n;
+    size_t nb_r = (size_t)p->nb_r;
+    if (agce_varlen_on() && g_sp[r].agce_nv > 0 &&
+        (g_sp[r].moe_variant == FPR_MOE_PROD_RSF || g_sp[r].moe_variant == FPR_MOE_PROD_FUSED)) {
+      const int32_t nv = g_sp[r].agce_nv - 1;
+      if (nv >= 0 && nv < p->R) nb_r = (size_t)nv * 64;
+    }
     if ((rc = ck(cudaEventRecord(k.ev_r, p->main)))) return rc;
     for (int q = 0; q < W; ++q) {
       if ((rc = ck(cudaStreamWaitEvent(p->cs[q], k.ev_r, 0)))) return rc;
-      if ((rc = ck(cudaMemcpyAsync(p->gr_dst[q], p->rr_src, (size_t)p->nb_r, cudaMemcpyDeviceToDevice, p->cs[q])))) return rc;
-      if ((rc = spin_until([&] { return g_cons[r][q].load(std::memory_order_acquire) >= n - 2; }))) return rc;
-      if ((rc = ck(cudaEventRecord(k.done[q][n & 1], p->cs[q])))) return rc;
+      if (nb_r > 0 && (rc = ck(cudaMemcpyAsync(p->gr_dst[q], p->rr_src, nb_r, cudaMemcpyDeviceToDevice, p->cs[q])))) return rc;
+      if ((rc = spin_until([&] { return g_cons[r][q].load(std::memory_order_acquire) >= n - kAgceRing; }))) return rc;
+      if ((rc = ck(cudaEventRecord(k.done[q][n & (kAgceRing - 1)], p->cs[q])))) return rc;
       g_rec[r][q].store(n, std::memory_order_release);
     }
     return FPR_OK;

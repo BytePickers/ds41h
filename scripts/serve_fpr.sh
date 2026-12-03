@@ -117,7 +117,7 @@ ARGS=(
   --tool-parser-plugin "$REPO/plugins/dsml_roundtrip.py"
   --tensor-parallel-size 1 "${MM_ARGS[@]}"
   --load-format dummy --kv-cache-dtype fp8_ds_mla
-  --max-model-len 655360 --max-num-seqs "$MAX_SEQS" --max-num-batched-tokens 17664
+  --max-model-len 655360 --max-num-seqs "$MAX_SEQS" --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-17664}"
   --enable-prefix-caching --enable-prompt-tokens-details "$ASYNC_FLAG"
   --speculative-config "$SPEC"
   --scheduler-cls "$SCHED_CLS"

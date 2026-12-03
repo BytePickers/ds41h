@@ -39,11 +39,13 @@ Measured (pf8_check.py, layer 10, 1 GPU, us per GEMM, 8-bit vs the 16-bit cuBLAS
 from __future__ import annotations
 
 import os
+import threading
 
 import torch
 
 ENABLED = os.environ.get("ENG_PF_ACT8_DENSE", "0") == "1"
-MIN_M = 256
+ALL_LAYERS = os.environ.get("ENG_PF_ACT8_DENSE_ALL", "0") == "1"
+MIN_M = int(os.environ.get("ENG_PF_ACT8_DENSE_MIN_M", "256"))
 NAMES = {"qkv": ("wq_a", "wkv"), "q_b": ("wq_b",), "wo_a": ("wo_a",), "wo_b": ("wo_b",)}
 WOA8 = os.environ.get("ENG_PF_ACT8_WOA", "0") == "1"   # wo_a in FP8 too (ropeq64.cu inverse RoPE + quant + fp8_einsum)
 _EXT = {}
@@ -58,6 +60,7 @@ _EXT = {}
 # the bug: one process per GPU.)
 DG_PERDEV = os.environ.get("ATTN_ACT8_DG_PERDEV", "1") == "1"
 _DG = {}
+_DG_LOCK = threading.Lock()
 
 
 def _dg():
@@ -73,21 +76,29 @@ def dg_num_sms() -> int:
 
 
 class _dg_device:
-    """with _dg_device(t): DeepGEMM calls for t's GPU (see DG_PERDEV); restores the previous SM count."""
+    """with _dg_device(t): DeepGEMM calls for t's GPU (see DG_PERDEV); restores the previous SM count (thread-safe)."""
 
     def __init__(self, t: torch.Tensor):
         self.d = t.device.index if DG_PERDEV else None
 
     def __enter__(self):
         if self.d is not None:
-            m = _dg()
-            self.old = int(m.get_num_sms())
-            m.set_num_sms(_DG["base"] - 2 * self.d)
+            _DG_LOCK.acquire()
+            try:
+                m = _dg()
+                self.old = int(m.get_num_sms())
+                m.set_num_sms(_DG["base"] - 2 * self.d)
+            except BaseException:
+                _DG_LOCK.release()
+                raise
         return self
 
     def __exit__(self, *exc):
         if self.d is not None:
-            _dg().set_num_sms(self.old)
+            try:
+                _dg().set_num_sms(self.old)
+            finally:
+                _DG_LOCK.release()
         return False
 
 
@@ -180,12 +191,24 @@ def wo_a(P: dict, o: torch.Tensor, pos: torch.Tensor, cos_sin: torch.Tensor, z: 
 def applies(layer: int, which: str, n_rows: int) -> bool:
     if not ENABLED or n_rows < MIN_M:
         return False
+    if ALL_LAYERS:
+        return True
     return layer < 20 or (layer == 20 and which == "qkv")
 
 
 def _gemm(x: torch.Tensor, fw, out: torch.Tensor) -> torch.Tensor:
+    DL = deploy_linear()
+    from vllm.utils.deep_gemm import fp8_gemm_nt
+
+    lead = x.shape[:-1]
+    x2d = x.reshape(-1, x.shape[-1])
+    if x2d.stride(-1) != 1 or x2d.stride(0) % 8 or x2d.data_ptr() % 16:
+        x2d = x2d.contiguous()
+    xq, xs = DL.act_quant(x2d, fw.kp)
+    y = torch.empty((x2d.shape[0], fw.n), dtype=torch.bfloat16, device=x.device) if out is None else out
     with _dg_device(x):
-        return deploy_linear().gemm_w8a8(x, fw, out=out)
+        fp8_gemm_nt((xq, xs), (fw.w, fw.ws), y, is_deep_gemm_e8m0_used=False)
+    return y.view(*lead, fw.n)
 
 
 def qkv(P: dict, a: torch.Tensor, out: torch.Tensor) -> torch.Tensor:

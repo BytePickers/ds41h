@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -150,13 +152,17 @@ class Core final : public ICore {
   }
   bool has_work() const override { return work_.load(); }
   bool pop_outputs(std::vector<WireOut>* batch, double timeout_s) override {
-    std::unique_lock<std::mutex> l(omu_);
-    if (!ocv_.wait_for(l, std::chrono::duration<double>(timeout_s), [this] { return !outq_.empty(); })) return false;
-    batch->clear();
-    while (!outq_.empty()) {
-      batch->push_back(std::move(outq_.front()));
-      outq_.pop_front();
+    {
+      std::unique_lock<std::mutex> l(omu_);
+      if (!ocv_.wait_for(l, std::chrono::duration<double>(timeout_s), [this] { return !outq_.empty(); })) return false;
+      batch->clear();
+      while (!outq_.empty()) {
+        batch->push_back(std::move(outq_.front()));
+        outq_.pop_front();
+      }
     }
+    for (WireOut& w : *batch)
+      if (w.frames.empty()) v1::encode_outputs(w.msg, &w.frames, cfg_.zero_copy_threshold);
     return true;
   }
 
@@ -217,11 +223,15 @@ class Core final : public ICore {
     }
   }
 
-  void emit(int64_t client, v1::EngineCoreOutputs e) {   // output thread: engine_index + encode
+  void emit(int64_t client, v1::EngineCoreOutputs e) {   // output thread encodes when PHYS_CORE_ASYNC_ENCODE != 0
+    static const bool async_enc = [] {
+      const char* v = std::getenv("PHYS_CORE_ASYNC_ENCODE");
+      return !(v != nullptr && std::strcmp(v, "0") == 0);
+    }();
     e.engine_index = cfg_.engine_index;
     WireOut w;
     w.client_index = client;
-    v1::encode_outputs(e, &w.frames, cfg_.zero_copy_threshold);
+    if (!async_enc) v1::encode_outputs(e, &w.frames, cfg_.zero_copy_threshold);
     w.msg = std::move(e);
     {
       std::lock_guard<std::mutex> g(omu_);

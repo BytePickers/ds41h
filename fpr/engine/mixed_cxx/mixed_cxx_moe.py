@@ -290,7 +290,7 @@ def _prepare(drv, r, s, L):
     if v < 0:
         return None
     E = drv.eng
-    if v in (FORK_V4, FORK_RAW) and E.lw[r][L].get("A8sh") is not None:
+    if v in (FORK_V4, FORK_RAW) and E.lw[r][L].get("A8sh") is not None and getattr(drv.EM.EA, "DENSE8", False):
         drv._moe_n["python"] += 1
         return None                                          # the 8-bit shared slice (DENSE8_ADD sh): Python
     st = getattr(E, "_agrs_st", None) if v == PROD_RSF else None

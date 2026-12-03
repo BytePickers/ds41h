@@ -102,10 +102,11 @@ def bucket_of(s, lw=None, layers=None) -> MoeBucketC:
         if layers is None:                               # default: the view's role layers among lw's (E.lw[r]: dict by layer)
             layers = _by_role(s, sorted(lw) if isinstance(lw, dict) else range(len(lw)))
         m = [0, 0]
-        for L in layers:
-            if lw[L].get("A8sh") is not None:
-                assert 0 <= L < NBITS, L
-                m[L >> 6] |= 1 << (L & 63)
+        if os.environ.get("ENG_C128_DENSE8", "0") == "1":
+            for L in layers:
+                if lw[L].get("A8sh") is not None:
+                    assert 0 <= L < NBITS, L
+                    m[L >> 6] |= 1 << (L & 63)
     else:
         ex = s.get("_cxx_moe_export")
         m = list(ex["spec"]["a8sh"]) if ex else [(1 << 64) - 1, (1 << 64) - 1]
@@ -156,10 +157,11 @@ def decide_spec(drv, r, s, layers) -> dict:
         Tall = len(E.devs) * s["R"]
         v4 = Tall <= 1365 and E.cfg.moe_v4 and (getattr(EM, "V4_MIXED", False) or E.cfg.moe_v4_mixed)
         d["fork_variant"] = M.FORK_V4 if v4 else M.FORK_RAW
-    for L in layers:
-        if E.lw[r][L].get("A8sh") is not None:
-            assert 0 <= L < NBITS, L
-            d["a8sh"][L >> 6] |= 1 << (L & 63)
+    if getattr(EM.EA, "DENSE8", False):
+        for L in layers:
+            if E.lw[r][L].get("A8sh") is not None:
+                assert 0 <= L < NBITS, L
+                d["a8sh"][L >> 6] |= 1 << (L & 63)
     return d
 
 

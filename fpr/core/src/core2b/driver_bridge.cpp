@@ -55,12 +55,13 @@ std::string DriverBridge::last_error(int rank) const {
   return s ? std::string(s) : std::string();
 }
 
-DrvStepParams step_params(bool chain_input, int64_t vcount, int32_t moe_variant) {
+DrvStepParams step_params(bool chain_input, int64_t vcount, int32_t moe_variant, int32_t agce_nv) {
   DrvStepParams sp;
   sp.chain_input = chain_input ? 1 : 0;
   sp.moe_variant = moe_variant;
   sp.moe_vcount = vcount;
   sp.moe_n_wait = 0;
+  sp.agce_nv = agce_nv;
   return sp;
 }
 

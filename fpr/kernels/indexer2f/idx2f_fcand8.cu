@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
   if (warp_idx == kMathThreads / 32 && cute::elect_one_sync()) {
     for (int i = 0; i < kQStages; ++i) full_q[i].init(1), empty_q[i].init(kMathThreads);
-    for (int i = 0; i < kMathWG * kKVStages; ++i) full_kv[i].init(1), empty_kv[i].init(128);   // fxA: every math thread of the warpgroup arrives
+    for (int i = 0; i < kMathWG * kKVStages; ++i) full_kv[i].init(1), empty_kv[i].init(4);   // 4 warps per math warpgroup (as idx2f_pf4)
     cutlass::arch::fence_barrier_init();
   }
   __syncthreads();
@@ -515,8 +515,9 @@ __global__ void __launch_bounds__(kThreads, 1)
           scale_kv_1 = ptx::ld_shared(ssc + sub_warp_offset + v_1_offset);
         }
         ptx::warpgroup_wait<0>();
-        if (p == C::NPAIR - 1) {   // fcand8: this warp's reads of the stage are done
-          empty_kv[wg * kKVStages + ks].arrive();   // fxA: per-thread release
+        if (p == C::NPAIR - 1) {   // fcand8: this warp's reads of the stage are done (warp-elected arrival, as idx2f_pf4)
+          __syncwarp();
+          if (lane == 0) empty_kv[wg * kKVStages + ks].arrive();
         }
 
         // Reduce over the head dim and store (verbatim DeepGEMM epilogue; weights read from smem per row)

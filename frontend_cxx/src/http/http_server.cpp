@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -194,6 +195,7 @@ class Conn : public std::enable_shared_from_this<Conn> {
  public:
   Server* srv = nullptr;
   int fd = -1;
+  int reactor_id = 0;
   uint64_t id = 0;
   std::string client;
 
@@ -544,6 +546,15 @@ void Response::fire_writable() {
   if (c) c->srv->pool().post(std::move(cb));
 }
 
+void Response::post(std::function<void()> cb) {
+  if (!cb) return;
+  auto c = conn_.lock();
+  if (c)
+    c->srv->pool().post(std::move(cb));
+  else
+    cb();
+}
+
 // ---------------------------------------------------------------------------------------
 // WorkerPool
 
@@ -693,16 +704,32 @@ void Server::start() {
         bound_port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port);
     }
   }
-  epfd_ = epoll_create1(EPOLL_CLOEXEC);
-  evfd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  if (epfd_ < 0 || evfd_ < 0) throw std::runtime_error("epoll/eventfd failed");
-  epoll_event ev{};
-  ev.events = EPOLLIN;
-  ev.data.fd = listen_fd_;
-  epoll_ctl(epfd_, EPOLL_CTL_ADD, listen_fd_, &ev);
-  ev.events = EPOLLIN;
-  ev.data.fd = evfd_;
-  epoll_ctl(epfd_, EPOLL_CTL_ADD, evfd_, &ev);
+  int n_io = opts_.io_threads;
+  if (n_io <= 0) {
+    const char* e = std::getenv("FE_IO_THREADS");
+    if (e && *e) n_io = std::atoi(e);
+    if (n_io <= 0) n_io = 4;
+  }
+  n_io = std::min(16, std::max(1, n_io));
+  reactors_.clear();
+  reactors_.reserve(size_t(n_io));
+  for (int i = 0; i < n_io; ++i) {
+    auto r = std::make_unique<Reactor>();
+    r->id = i;
+    r->epfd = epoll_create1(EPOLL_CLOEXEC);
+    r->evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (r->epfd < 0 || r->evfd < 0) throw std::runtime_error("epoll/eventfd failed");
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = r->evfd;
+    epoll_ctl(r->epfd, EPOLL_CTL_ADD, r->evfd, &ev);
+    if (i == 0) {
+      ev.events = EPOLLIN;
+      ev.data.fd = listen_fd_;
+      epoll_ctl(r->epfd, EPOLL_CTL_ADD, listen_fd_, &ev);
+    }
+    reactors_.push_back(std::move(r));
+  }
   int nw = opts_.workers;
   if (nw <= 0) {
     int hw = int(std::thread::hardware_concurrency());
@@ -710,34 +737,48 @@ void Server::start() {
   }
   pool_ = std::make_unique<WorkerPool>(nw);
   running_ = true;
-  io_thread_ = std::thread([this] { io_loop(); });
+  for (auto& r : reactors_) {
+    Reactor* rp = r.get();
+    rp->thr = std::thread([this, rp] { io_loop(*rp); });
+  }
 }
 
-void Server::wake() {
+void Server::wake(Reactor& r) {
+  if (r.evfd < 0) return;
   uint64_t one = 1;
-  ssize_t r = ::write(evfd_, &one, sizeof one);
-  (void)r;
+  ssize_t n = ::write(r.evfd, &one, sizeof one);
+  (void)n;
+}
+
+void Server::post_reactor(Reactor& r, std::function<void()> fn) {
+  {
+    std::lock_guard<std::mutex> lk(r.post_mu);
+    r.posted.push_back(std::move(fn));
+  }
+  wake(r);
 }
 
 void Server::post_io(std::function<void()> fn) {
-  {
-    std::lock_guard<std::mutex> lk(post_mu_);
-    posted_.push_back(std::move(fn));
-  }
-  wake();
+  if (!reactors_.empty()) post_reactor(*reactors_[0], std::move(fn));
 }
 
 void Server::schedule_flush(const std::shared_ptr<Conn>& c) {
+  if (reactors_.empty()) return;
+  Reactor& r = *reactors_[size_t(c->reactor_id) % reactors_.size()];
   {
-    std::lock_guard<std::mutex> lk(post_mu_);
-    flush_q_.push_back(c);
+    std::lock_guard<std::mutex> lk(r.post_mu);
+    r.flush_q.push_back(c);
   }
-  wake();
+  wake(r);
 }
 
 size_t Server::connections() const {
-  std::lock_guard<std::mutex> lk(conns_mu_);
-  return conns_.size();
+  size_t tot = 0;
+  for (const auto& r : reactors_) {
+    std::lock_guard<std::mutex> lk(r->conns_mu);
+    tot += r->conns.size();
+  }
+  return tot;
 }
 
 void Server::stop(double grace_s) {
@@ -746,37 +787,43 @@ void Server::stop(double grace_s) {
     return;
   }
   stopping_ = true;
-  // Stop accepting and close idle connections on the IO thread.
-  post_io([this] {
-    if (listen_fd_ >= 0) {
-      epoll_ctl(epfd_, EPOLL_CTL_DEL, listen_fd_, nullptr);
-      ::close(listen_fd_);
-      listen_fd_ = -1;
-    }
-    std::vector<std::shared_ptr<Conn>> idle;
-    {
-      std::lock_guard<std::mutex> lk(conns_mu_);
-      for (auto& [fd, c] : conns_)
-        if (c->st != Conn::St::Dispatched) idle.push_back(c);
-    }
-    for (auto& c : idle) close_conn(c, false);
-  });
+  // Stop accepting on reactor 0 and close idle connections on every reactor.
+  for (auto& rp : reactors_) {
+    Reactor* r = rp.get();
+    post_reactor(*r, [this, r] {
+      if (r->id == 0 && listen_fd_ >= 0) {
+        epoll_ctl(r->epfd, EPOLL_CTL_DEL, listen_fd_, nullptr);
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+      }
+      std::vector<std::shared_ptr<Conn>> idle;
+      {
+        std::lock_guard<std::mutex> lk(r->conns_mu);
+        for (auto& [fd, c] : r->conns)
+          if (c->st != Conn::St::Dispatched) idle.push_back(c);
+      }
+      for (auto& c : idle) close_conn(c, false);
+    });
+  }
   auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(grace_s);
   while (inflight_.load() > 0 && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   running_ = false;
-  wake();
-  if (io_thread_.joinable()) io_thread_.join();
+  for (auto& r : reactors_) wake(*r);
+  for (auto& r : reactors_)
+    if (r->thr.joinable()) r->thr.join();
   std::vector<std::shared_ptr<Conn>> all;
-  {
-    std::lock_guard<std::mutex> lk(conns_mu_);
-    for (auto& [fd, c] : conns_) all.push_back(c);
+  for (auto& r : reactors_) {
+    std::lock_guard<std::mutex> lk(r->conns_mu);
+    for (auto& [fd, c] : r->conns) all.push_back(c);
   }
   for (auto& c : all) close_conn(c, true);
   if (pool_) pool_->stop();
-  if (epfd_ >= 0) ::close(epfd_);
-  if (evfd_ >= 0) ::close(evfd_);
-  epfd_ = evfd_ = -1;
+  for (auto& r : reactors_) {
+    if (r->epfd >= 0) ::close(r->epfd);
+    if (r->evfd >= 0) ::close(r->evfd);
+    r->epfd = r->evfd = -1;
+  }
 }
 
 void Server::update_interest(const std::shared_ptr<Conn>& c) {
@@ -800,14 +847,15 @@ void Server::update_interest(const std::shared_ptr<Conn>& c) {
     if (c->ssl && (want & EPOLLIN) && SSL_pending(c->ssl) > 0) kick = true;
 #endif
   }
+  Reactor& r = *reactors_[size_t(c->reactor_id) % reactors_.size()];
   if (want != c->interest) {
     epoll_event ev{};
     ev.events = want;
     ev.data.fd = c->fd;
-    epoll_ctl(epfd_, EPOLL_CTL_MOD, c->fd, &ev);
+    epoll_ctl(r.epfd, EPOLL_CTL_MOD, c->fd, &ev);
     c->interest = want;
   }
-  if (kick) tls_kick_.push_back(c);
+  if (kick) r.tls_kick.push_back(c);
 }
 
 void Server::do_accept() {
@@ -863,11 +911,13 @@ void Server::do_accept() {
     ev.events = EPOLLIN | EPOLLRDHUP;
     ev.data.fd = fd;
     c->interest = ev.events;
+    Reactor& target = *reactors_[size_t(next_reactor_++ % reactors_.size())];
+    c->reactor_id = target.id;
     {
-      std::lock_guard<std::mutex> lk(conns_mu_);
-      conns_[fd] = c;
+      std::lock_guard<std::mutex> lk(target.conns_mu);
+      target.conns[fd] = c;
     }
-    epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev);
+    epoll_ctl(target.epfd, EPOLL_CTL_ADD, fd, &ev);
   }
 }
 
@@ -875,7 +925,8 @@ void Server::close_conn(const std::shared_ptr<Conn>& c, bool notify) {
   if (c->st == Conn::St::Closed) return;
   bool was_dispatched = c->st == Conn::St::Dispatched;
   c->st = Conn::St::Closed;
-  if (epfd_ >= 0) epoll_ctl(epfd_, EPOLL_CTL_DEL, c->fd, nullptr);
+  Reactor& r = *reactors_[size_t(c->reactor_id) % reactors_.size()];
+  if (r.epfd >= 0) epoll_ctl(r.epfd, EPOLL_CTL_DEL, c->fd, nullptr);
   int fd;
   {
     std::lock_guard<std::mutex> lk(c->mu);
@@ -899,9 +950,9 @@ void Server::close_conn(const std::shared_ptr<Conn>& c, bool notify) {
     ::close(c->fd);
   }
   {
-    std::lock_guard<std::mutex> lk(conns_mu_);
-    auto it = conns_.find(fd);
-    if (it != conns_.end() && it->second == c) conns_.erase(it);
+    std::lock_guard<std::mutex> lk(r.conns_mu);
+    auto it = r.conns.find(fd);
+    if (it != r.conns.end() && it->second == c) r.conns.erase(it);
   }
   if (c->resp) {
     auto r = std::move(c->resp);
@@ -1325,29 +1376,29 @@ void Server::on_writable_ev(const std::shared_ptr<Conn>& c) {
   update_interest(c);
 }
 
-void Server::io_loop() {
+void Server::io_loop(Reactor& r) {
   epoll_event evs[256];
   auto last_sweep = std::chrono::steady_clock::now();
   while (running_.load()) {
-    int n = epoll_wait(epfd_, evs, 256, tls_kick_.empty() ? 250 : 0);
+    int n = epoll_wait(r.epfd, evs, 256, r.tls_kick.empty() ? 250 : 0);
     for (int i = 0; i < n; ++i) {
       int fd = evs[i].data.fd;
       uint32_t e = evs[i].events;
-      if (fd == listen_fd_) {
+      if (r.id == 0 && fd == listen_fd_) {
         if (!stopping_) do_accept();
         continue;
       }
-      if (fd == evfd_) {
+      if (fd == r.evfd) {
         uint64_t v;
-        while (::read(evfd_, &v, sizeof v) > 0) {
+        while (::read(r.evfd, &v, sizeof v) > 0) {
         }
         continue;
       }
       std::shared_ptr<Conn> c;
       {
-        std::lock_guard<std::mutex> lk(conns_mu_);
-        auto it = conns_.find(fd);
-        if (it != conns_.end()) c = it->second;
+        std::lock_guard<std::mutex> lk(r.conns_mu);
+        auto it = r.conns.find(fd);
+        if (it != r.conns.end()) c = it->second;
       }
       if (!c) continue;
       if (e & (EPOLLERR | EPOLLHUP)) {
@@ -1372,18 +1423,18 @@ void Server::io_loop() {
     std::vector<std::function<void()>> posted;
     std::vector<std::weak_ptr<Conn>> flushes;
     {
-      std::lock_guard<std::mutex> lk(post_mu_);
-      posted.swap(posted_);
-      flushes.swap(flush_q_);
+      std::lock_guard<std::mutex> lk(r.post_mu);
+      posted.swap(r.posted);
+      flushes.swap(r.flush_q);
     }
     for (auto& w : flushes)
       if (auto c = w.lock())
         if (c->st != Conn::St::Closed) on_writable_ev(c);
     for (auto& f : posted) f();
     // TLS: connections with decrypted input still inside SSL (no epoll event will come for it)
-    if (!tls_kick_.empty()) {
+    if (!r.tls_kick.empty()) {
       std::vector<std::weak_ptr<Conn>> kicks;
-      kicks.swap(tls_kick_);
+      kicks.swap(r.tls_kick);
       for (auto& w : kicks)
         if (auto c = w.lock())
           if (c->st != Conn::St::Closed && c->st != Conn::St::Handshake && (c->interest & EPOLLIN)) on_readable(c);
@@ -1394,8 +1445,8 @@ void Server::io_loop() {
       last_sweep = now;
       std::vector<std::shared_ptr<Conn>> expired, hs_expired;
       {
-        std::lock_guard<std::mutex> lk(conns_mu_);
-        for (auto& [cfd, c] : conns_) {
+        std::lock_guard<std::mutex> lk(r.conns_mu);
+        for (auto& [cfd, c] : r.conns) {
           if (c->st == Conn::St::Handshake) {  // TLS handshake allowance (slow / stuck clients)
             if (now > c->hs_deadline) hs_expired.push_back(c);
             continue;

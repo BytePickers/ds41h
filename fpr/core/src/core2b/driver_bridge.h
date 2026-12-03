@@ -18,7 +18,7 @@ struct DrvStepParams {                  // = FprStepParams (pieces.h)
   int32_t chain_input = 0;
   int32_t moe_variant = -1;
   int64_t moe_vcount = 0;
-  int32_t moe_n_wait = 0, pad0_ = 0;
+  int32_t moe_n_wait = 0, agce_nv = 0;   // agce_nv: 0 = full R, else valid_rows + 1 for variable-length AGCE copies
   void* moe_wait[4] = {nullptr, nullptr, nullptr, nullptr};
 };
 struct DrvProgEntry { int32_t kind, layer; int64_t handle; int32_t arg, pad_; };   // = FprProgEntry
@@ -45,7 +45,7 @@ class DriverBridge {
   LastErrFn last_err_ = nullptr;
 };
 
-DrvStepParams step_params(bool chain_input, int64_t vcount, int32_t moe_variant);
+DrvStepParams step_params(bool chain_input, int64_t vcount, int32_t moe_variant, int32_t agce_nv = 0);
 
 }  // namespace core2b
 }  // namespace fpr

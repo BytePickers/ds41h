@@ -64,6 +64,9 @@ Engine::~Engine() {   // nd's own pinned result sets / events / hsdprep error wo
     }
     if (mig_src_ev_[r]) cudaEventDestroy(mig_src_ev_[r]);
     if (mig_done_ev_[r]) cudaEventDestroy(mig_done_ev_[r]);
+    if (rx_err_h_[r]) cudaFreeHost(rx_err_h_[r]);
+    if (rx_err_ev_[r]) cudaEventDestroy(rx_err_ev_[r]);
+    if (st_draft_h_[r]) cudaFreeHost(st_draft_h_[r]);
   }
 }
 
@@ -889,6 +892,20 @@ Status Engine::ext_init(std::string* err) {
     if (!ck(cudaMalloc((void**)&prep_err_[r], 2 * sizeof(int32_t)), "hsdprep err", err) ||
         !ck(cudaMemset(prep_err_[r], 0, 2 * sizeof(int32_t)), "hsdprep err", err))
       return Status::INTERNAL;
+    {
+      int64_t numel = 1;
+      for (int d = 0; d < rs.rx_err.ndim; ++d) numel *= rs.rx_err.shape[d];
+      rx_err_n_[r] = std::max<int64_t>(numel, 1);
+      if (!ck(cudaHostAlloc((void**)&rx_err_h_[r], (size_t)(rx_err_n_[r] * 4), cudaHostAllocPortable), "rx_err host", err) ||
+          !ck(cudaEventCreateWithFlags(&rx_err_ev_[r], cudaEventDisableTiming), "rx_err event", err))
+        return Status::INTERNAL;
+    }
+    {
+      const int64_t sr = std::max<int64_t>(rs.next_ids.shape[0], 1);
+      st_draft_rows_ = std::max(st_draft_rows_, sr);
+      if (!ck(cudaHostAlloc((void**)&st_draft_h_[r], (size_t)(sr * K1 * 8), cudaHostAllocPortable), "st_draft host", err))
+        return Status::INTERNAL;
+    }
   }
   if (mixed_off_.empty()) {
     std::string e2;
@@ -898,6 +915,8 @@ Status Engine::ext_init(std::string* err) {
       mx_start_h_.fill(nullptr);
       mx_acc_h_.fill(nullptr);
       mx_acc_d_.fill(nullptr);
+      mx_acc_ev_.fill(nullptr);
+      pcpre_.fill(nullptr);
       mx_idx_d_.fill(nullptr);
       for (auto& a : mx_idx_h_) a.fill(nullptr);
       for (auto& a : mx_idx_ev_) a.fill(nullptr);
@@ -1071,16 +1090,21 @@ bool Engine::is_steady(const std::vector<StepBatch>& b, int64_t R, const StepHos
   for (const auto& sb : b)
     for (const auto& se : sb.seqs)
       if (se.kind != "decode" || se.n_rows != 4) return false;
-  auto sig = [](const std::vector<StepBatch>& x) {   // Steady.signature
-    std::ostringstream o;
-    for (const auto& sb : x) {
-      o << "[";
-      for (const auto& se : sb.seqs) o << se.rid << "," << se.state_slot << "," << se.kind << "," << se.n_rows << "," << se.row0 << ";";
-      o << "]";
+  // Zero-allocation structural equality of Steady.signature across all ranks
+  const std::vector<StepBatch>& prev_b = inflight_->batches;
+  if (b.size() != prev_b.size()) return false;
+  for (size_t r = 0; r < b.size(); ++r) {
+    const auto& s1 = b[r].seqs;
+    const auto& s2 = prev_b[r].seqs;
+    if (s1.size() != s2.size()) return false;
+    for (size_t i = 0; i < s1.size(); ++i) {
+      const SeqEntry& a = s1[i];
+      const SeqEntry& c = s2[i];
+      if (a.rid != c.rid || a.state_slot != c.state_slot || a.n_rows != c.n_rows || a.row0 != c.row0 || a.kind != c.kind)
+        return false;
     }
-    return o.str();
-  };
-  return sig(b) == sig(inflight_->batches);
+  }
+  return true;
 }
 
 namespace {
@@ -1501,9 +1525,12 @@ Status Engine::structured_drafts_(Handle* h, std::string* err) {
 Status Engine::drafts_into_(const std::vector<StepBatch>& b, const std::vector<GrammarRows>& g, std::vector<StepResult>* resv,
                             std::string* err) {
   const int64_t K1 = cfg_.k + 1;
-  for (int r = 0; r < h_->n_ranks && r < (int)b.size() && r < (int)resv->size(); ++r) {
+  const int W = std::min<int>({h_->n_ranks, (int)b.size(), (int)resv->size()});
+  std::array<std::vector<std::pair<int64_t, Rid>>, NW> wants;
+  // Pass 1: collect structured targets and enqueue pinned async D2H on all ranks concurrently
+  for (int r = 0; r < W; ++r) {
     StepResult& res = (*resv)[(size_t)r];
-    std::vector<std::pair<int64_t, Rid>> want;
+    auto& want = wants[(size_t)r];
     const auto& seqs = b[(size_t)r].seqs;
     for (size_t si = 0; si < seqs.size(); ++si) {
       const Rid& rid = seqs[si].rid;
@@ -1522,17 +1549,26 @@ Status Engine::drafts_into_(const std::vector<StepBatch>& b, const std::vector<G
     }
     const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
     cudaStream_t xs = (cudaStream_t)rs.xstream;
-    std::vector<int64_t> buf(want.size() * (size_t)K1);
+    int64_t* dst = st_draft_h_[r];
     for (size_t j = 0; j < want.size(); ++j) {
       if (want[j].first >= rs.next_ids.shape[0]) {
         if (err) *err = "nd_engine: structured drafts: seq index beyond next_ids rows";
         return Status::INTERNAL;
       }
       const int64_t* src = reinterpret_cast<const int64_t*>(rs.next_ids.data) + want[j].first * K1;
-      if (!ck(cudaMemcpyAsync(buf.data() + j * K1, src, (size_t)K1 * 8, cudaMemcpyDeviceToHost, xs), "structured drafts", err))
+      if (!ck(cudaMemcpyAsync(dst + j * K1, src, (size_t)K1 * 8, cudaMemcpyDeviceToHost, xs), "structured drafts", err))
         return Status::INTERNAL;
     }
-    if (!ck(cudaStreamSynchronize(xs), "structured drafts", err)) return Status::INTERNAL;
+  }
+  // Pass 2: synchronize all active ranks and materialize draft vectors
+  for (int r = 0; r < W; ++r) {
+    const auto& want = wants[(size_t)r];
+    if (want.empty()) continue;
+    const FprEhRankState& rs = h_->ranks[r];
+    const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+    if (!ck(cudaStreamSynchronize((cudaStream_t)rs.xstream), "structured drafts", err)) return Status::INTERNAL;
+    StepResult& res = (*resv)[(size_t)r];
+    const int64_t* buf = st_draft_h_[r];
     for (size_t j = 0; j < want.size(); ++j) {
       std::vector<int32_t> d((size_t)(K1 - 1));
       for (int64_t q = 1; q < K1; ++q) d[(size_t)(q - 1)] = (int32_t)buf[j * K1 + q];
@@ -1545,24 +1581,62 @@ Status Engine::drafts_into_(const std::vector<StepBatch>& b, const std::vector<G
 
 Status Engine::post_extract(Handle* h, std::string* err) {   // D13._post_extract
   ++n_extract_;
-  if (n_extract_ % cfg_.err_every == 0)
-    for (int r = 0; r < h_->n_ranks; ++r) {   // rowexp's cumulative ring-miss counters (a host sync each, as Python)
-      const FprEhRankState& rs = h_->ranks[r];
-      const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
-      int64_t numel = 1;
-      for (int d = 0; d < rs.rx_err.ndim; ++d) numel *= rs.rx_err.shape[d];
-      std::vector<int32_t> e(numel);
-      cudaStream_t xs = (cudaStream_t)rs.xstream;
-      if (!ck(cudaMemcpyAsync(e.data(), rs.rx_err.data, numel * 4, cudaMemcpyDeviceToHost, xs), "rowexp err", err) ||
-          !ck(cudaStreamSynchronize(xs), "rowexp err", err))
-        return Status::INTERNAL;
-      int64_t sum = 0;
-      for (int32_t x : e) sum += x;
-      if (sum != err_seen_[r]) {
-        stats_["rowexp_miss"] += sum - err_seen_[r];
-        err_seen_[r] = sum;
+  static const bool sync_err = [] {
+    const char* v = std::getenv("ND_ERR_SYNC");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+  }();
+  if (!sync_err && rx_err_pending_) {
+    // Non-blocking harvest of the previous periodic async D2H once all ranks' events are ready.
+    bool ready = true;
+    for (int r = 0; r < h_->n_ranks; ++r) {
+      const cudaError_t q = cudaEventQuery(rx_err_ev_[r]);
+      if (q == cudaErrorNotReady) { ready = false; break; }
+      if (q != cudaSuccess) {
+        if (!ck(q, "rowexp err query", err)) return Status::INTERNAL;
       }
     }
+    if (ready) {
+      for (int r = 0; r < h_->n_ranks; ++r) {
+        int64_t sum = 0;
+        for (int64_t i = 0; i < rx_err_n_[r]; ++i) sum += rx_err_h_[r][i];
+        if (sum != err_seen_[r]) {
+          stats_["rowexp_miss"] += sum - err_seen_[r];
+          err_seen_[r] = sum;
+        }
+      }
+      rx_err_pending_ = false;
+    }
+  }
+  if (n_extract_ % cfg_.err_every == 0) {
+    if (sync_err) {
+      for (int r = 0; r < h_->n_ranks; ++r) {
+        const FprEhRankState& rs = h_->ranks[r];
+        const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+        cudaStream_t xs = (cudaStream_t)rs.xstream;
+        if (!ck(cudaMemcpyAsync(rx_err_h_[r], rs.rx_err.data, (size_t)(rx_err_n_[r] * 4), cudaMemcpyDeviceToHost, xs),
+                "rowexp err", err) ||
+            !ck(cudaStreamSynchronize(xs), "rowexp err", err))
+          return Status::INTERNAL;
+        int64_t sum = 0;
+        for (int64_t i = 0; i < rx_err_n_[r]; ++i) sum += rx_err_h_[r][i];
+        if (sum != err_seen_[r]) {
+          stats_["rowexp_miss"] += sum - err_seen_[r];
+          err_seen_[r] = sum;
+        }
+      }
+    } else if (!rx_err_pending_) {
+      for (int r = 0; r < h_->n_ranks; ++r) {
+        const FprEhRankState& rs = h_->ranks[r];
+        const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+        cudaStream_t xs = (cudaStream_t)rs.xstream;
+        if (!ck(cudaMemcpyAsync(rx_err_h_[r], rs.rx_err.data, (size_t)(rx_err_n_[r] * 4), cudaMemcpyDeviceToHost, xs),
+                "rowexp err", err) ||
+            !ck(cudaEventRecord(rx_err_ev_[r], xs), "rowexp err event", err))
+          return Status::INTERNAL;
+      }
+      rx_err_pending_ = true;
+    }
+  }
   if (inflight_ == h) inflight_ = nullptr;
   return Status::OK;
 }

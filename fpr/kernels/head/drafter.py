@@ -122,6 +122,8 @@ MHC_SPLIT = os.environ.get("HSD_MHC_SPLIT", "0") not in ("0", "")
 # chunks), split / RS fold at any row count; same bits (A/B: bench_hsd1.py --ab).
 MHC2 = os.environ.get("HSD_MHC2", "0") not in ("0", "")
 _V4 = None
+_X2 = None
+HSD_MOE_X2 = os.environ.get("HSD_MOE_X2", "0") == "1"
 
 
 def v4_ext():
@@ -136,6 +138,20 @@ def v4_ext():
         from moe_v4 import v4
         _V4 = v4.load()
     return _V4
+
+
+def x2_ext():
+    """R6k: reuse the engine's already-built moe_x2 (W4A8 GEMM1 + W4A16 GEMM2 + MX_PDL=1 + 2-stage gather_w8) in the drafter."""
+    global _X2
+    if _X2 is None:
+        kdir = os.path.dirname(HERE)
+        if kdir not in sys.path:
+            sys.path.insert(0, kdir)
+        from moe_x2 import moe_x2 as X2
+        d = {"X2_W8": "1", "X2_PRE": "0", "X2_ASC": "0", "X2_FASTEPI": "1", "X2_SLDS": "1"}
+        broot = os.environ.get("MOE_X2_BUILD", os.path.join(os.path.dirname(kdir), "engine/build/moe_x2"))
+        _X2 = X2.load(d, build_root=broot)
+    return _X2
 
 
 def block_attn_cpu(rd, cfg, i):
@@ -329,7 +345,10 @@ class DraftRank:
                 ptok=torch.zeros(Tall, dtype=torch.int32, device=dv), inv=torch.zeros(Tall, device=dv),
                 Y=torch.zeros(P, D, dtype=bf, device=dv), part=e(Tall, D, dt=bf), gu=e(Tall, 2 * I_RANK, dt=bf),
                 hsh=e(Tall, I_RANK, dt=bf), sh=e(Tall, D, dt=bf), empty_f=torch.zeros(0, device=dv),
+                x2ctr=torch.zeros(4, dtype=torch.int32, device=dv),
             )
+            if HSD_MOE_X2 and 192 <= Tall <= 1365:
+                x2_ext()
             self.b["ptok0"] = torch.zeros(0, dtype=torch.int32, device=dv)
             self.sh_stream = None  # v4: the shared expert on a side stream
             self.sched = None
@@ -652,9 +671,16 @@ class DraftRank:
             r4.route2r(rows, Tall, m["ecs"], m["t1"], m["t2"], m["counts"], m["slotmap"], m["rts"], m["sms"])
         else:
             r4.route2(ids, wts, Tall, m["ecs"], m["t1"], m["t2"], m["counts"], m["slotmap"], m["rts"], m["sms"], m["empty_f"])
-        e4.prepr6(fall, m["ecs"], m["counts"], m["img"], m["ptok"], m["inv"], m["sms"])
-        e4.gemm1r(B["w13"], B["s13"], m["ecs"], m["t1"], m["counts"], m["img"], m["himg"], 0)
-        e4.gemm2r(B["w2"], B["s2"], m["ecs"], m["t2"], m["counts"], m["himg"], m["Y"], 0)
+        if HSD_MOE_X2 and 192 <= Tall <= 1365:
+            xm = x2_ext()
+            asc = m["x2ctr"].view(torch.float32)
+            xm.gather_w8(fall, m["ecs"], m["counts"], m["img"], asc, 0)
+            xm.gemm1(B["w13"], B["s13"], m["ecs"], m["counts"], m["img"], m["himg"], m["x2ctr"], asc, asc, 0)
+            xm.gemm2(B["w2"], B["s2"], m["ecs"], m["counts"], m["himg"], m["Y"], m["x2ctr"], asc, 0)
+        else:
+            e4.prepr6(fall, m["ecs"], m["counts"], m["img"], m["ptok"], m["inv"], m["sms"])
+            e4.gemm1r(B["w13"], B["s13"], m["ecs"], m["t1"], m["counts"], m["img"], m["himg"], 0)
+            e4.gemm2r(B["w2"], B["s2"], m["ecs"], m["t2"], m["counts"], m["himg"], m["Y"], 0)
         cur.wait_event(ev2)
         e4.combine(m["Y"], m["slotmap"], m["sh"], m["part"])
 
