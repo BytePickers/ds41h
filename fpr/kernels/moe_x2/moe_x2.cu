@@ -41,6 +41,13 @@
 #define X2_W8G2 0  // with X2_W8: GEMM1 writes H as e4m3 + per (token, 32-block) scales (act_quant of the w2 input) and
                    // GEMM2 runs W4A8 too (fp8 wgmma, SW64 k64 slabs of H); 0: f16 H image + moe_x's GEMM2
 #endif
+#ifndef X2_G2_FIXED
+#define X2_G2_FIXED 0  // R8: with X2_W8G2=1, defer ec->wt[n] to GEMM2 epilogue and quantize bounded silu(gt)*up ([-100,100])
+                       // directly to e4m3 with fixed scale (zero amax/bar.sync/hsc/X_BYTES/tsc-fold overhead!)
+#endif
+#ifndef X2_G2_FSCALE
+#define X2_G2_FSCALE 4  // integer fixed pre-scale for silu(gt)*up -> e4m3 (4 maps [-100,100] -> [-400,400] within [-448,448])
+#endif
 #ifndef X2_ABL
 #define X2_ABL 0  // W4A8 timing ablations (results invalid): 1 no wgmma (dequant + fold only), 2 no fold (wgmma only),
                  // 3 no dequant (raw words as A), 4 no scale extraction (constant scales)
@@ -222,7 +229,7 @@ template <>
 struct Cfg<1> {  // GEMM1: K = 5120 = 80 k64 steps; rows: per warpgroup 32 gate + 32 up (interleaved per warp, as moe_v4)
   static constexpr int KSP = MX_KS1 ? 2 : 1;  // K-split pairs
   static constexpr int NWG = MX_KS1 ? 4 : MX_NWG1, RWG = NWG / KSP, NCW = 4 * NWG, BR = 32 * RWG, Q = IR / BR, KB = 80;
-  static constexpr int XB = MX_KS1 ? 256 * 8 * 4 : (X2_W8 && X2_W8G2) ? 4 * 4 * NMAX * 4 : 0;  // pair hand-off / W8G2 amax
+  static constexpr int XB = MX_KS1 ? 256 * 8 * 4 : (X2_W8 && X2_W8G2 && !X2_G2_FIXED) ? 4 * 4 * NMAX * 4 : 0;  // pair hand-off / W8G2 amax
   static constexpr int PTH = MX_KS1 ? 128 : 32;        // producer threads
   static constexpr int OFF_B = 0, B_BYTES = MX_B1;
   static constexpr int OFF_A = B_BYTES, A_BYTES = 8 * 2 * BR * 32;  // 8 k64 x (gate + up) x BR rows x 32 B
@@ -250,7 +257,7 @@ struct Cfg<2> {  // GEMM2: K = 576 = 9 k64 steps; rows: 64 per warpgroup
   static constexpr int OFF_A = (B_BYTES + 1023) / 1024 * 1024,
                        A_BYTES = ((X2_W8G2 && X2_G2CH == 3) || (!X2_W8G2 && MX_NS2 == 0)) ? BR * 96 : BR * (IR / 2);
   static constexpr int OFF_S = OFF_A + A_BYTES, S_BYTES = BR * 18;
-  static constexpr int OFF_X = (OFF_S + S_BYTES + 15) / 16 * 16, X_BYTES = X2_W8G2 ? 20 * NMAX * 4 : 0;  // H block scales
+  static constexpr int OFF_X = (OFF_S + S_BYTES + 15) / 16 * 16, X_BYTES = (X2_W8G2 && !X2_G2_FIXED) ? 20 * NMAX * 4 : 0;  // H block scales
   static constexpr int OFF_H = (OFF_X + X_BYTES + 15) / 16 * 16;
   static constexpr int STAGE = (OFF_H + 64 + 1023) / 1024 * 1024;
   static constexpr int STG = NCW * 512;  // per warp: bf16 Y staging [16 tokens][16 rows]
@@ -598,7 +605,7 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
         continue;
       }
       const unsigned bB = (unsigned)(CH * npad * (((MODE == 1 && X2_W8) || (MODE == 2 && X2_W8G2)) ? 64 : 128));
-      const unsigned bX = (MODE == 1 && X2_W8 && X2_ASC) || (MODE == 2 && X2_W8G2) ? (unsigned)(2 * CH * npad * 4) : 0u;
+      const unsigned bX = (MODE == 1 && X2_W8 && X2_ASC) || (MODE == 2 && X2_W8G2 && !X2_G2_FIXED) ? (unsigned)(2 * CH * npad * 4) : 0u;
       unsigned bA, bS;
       if (MODE == 1) {
         bA = MX_NOW ? 0u : (unsigned)(CH * 2 * C::BR * 32), bS = MX_NOW ? 0u : (unsigned)C::S_BYTES;
@@ -1338,6 +1345,28 @@ __device__ __forceinline__ void run_item_w8(const Args<1>& a, char* ring, uint64
     }
   } ept{te0, pf[4]};
   const EC* ec = (const EC*)(slots + h0.slot * ECB);  // moe_v4 GEMM1 epilogue (ec.inv: X2_ASC=0 the token scale, else 1)
+  if constexpr (X2_W8G2 && X2_G2_FIXED) {
+    // R8: silu(gt) * up is strictly bounded in [-100, 100]; scale directly into e4m3 with zero amax/bar.sync/hsc!
+    // ec->wt[n] is applied once in GEMM2's epilogue.
+    const long long pre = ec->img_off / (80 * 128);
+    const int blk = (C::BR / 32) * h0.q + c, kk = 8 * w + g, L = (kk & 1) ? 16 + (kk >> 1) : (kk >> 1), kg = 32 * blk + L;
+    char* hb = a.h8 + pre * 576 + (size_t)(kg >> 6) * N * 64;
+#pragma unroll
+    for (int nb = 0; nb < N / 8; ++nb)
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const int n = 8 * nb + 2 * tq + hh;
+        float hv = 0.f;
+        if (ec->tok[n] >= 0) {
+          const float iv = ec->inv[n];
+          const float gt = fminf(acc[4 * nb + hh] * EPI * iv, 10.f);
+          const float up = fminf(fmaxf(acc[4 * nb + 2 + hh] * EPI * iv, -10.f), 10.f);
+          hv = (X2_FASTEPI ? __fdividef(gt, 1.f + __expf(-gt)) : gt / (1.f + expf(-gt))) * up * float(X2_G2_FSCALE);
+        }
+        hb[sw64(n, kg & 63)] = (char)__nv_cvt_float_to_fp8(hv, __NV_SATFINITE, __NV_E4M3);
+      }
+    return;
+  }
   if constexpr (X2_W8G2) {
     // H as e4m3 with act_quant's numerics per (token, the 32 intermediates of this warpgroup = one w2 K block): amax over
     // the 8 g-lanes (shuffles), then the 4 warps (xb[c][w][n], named barrier 2 + c); h = SiLU(gate) x up x weight
@@ -1433,15 +1462,20 @@ __device__ __forceinline__ void stage_w8g2(const Args<2>& a, const char* st, int
 #pragma unroll
     for (int j = 0; j < NB; ++j) {
       if (j >= nbk) break;
-      float tsc[N / 4];
-      const float* xs = (const float*)(st + C::OFF_X) + (j0 + j) * N + 2 * tq;
+      if constexpr (X2_G2_FIXED) {
 #pragma unroll
-      for (int nb = 0; nb < N / 8; ++nb) {
-        const float2 v = *(const float2*)(xs + 8 * nb);
-        tsc[2 * nb] = v.x, tsc[2 * nb + 1] = v.y;
+        for (int i = 0; i < N / 2; ++i) acc[i] = fmaf(Q[j][i], fabsf((i & 2) ? fh[j] : fg[j]), acc[i]);
+      } else {
+        float tsc[N / 4];
+        const float* xs = (const float*)(st + C::OFF_X) + (j0 + j) * N + 2 * tq;
+#pragma unroll
+        for (int nb = 0; nb < N / 8; ++nb) {
+          const float2 v = *(const float2*)(xs + 8 * nb);
+          tsc[2 * nb] = v.x, tsc[2 * nb + 1] = v.y;
+        }
+#pragma unroll
+        for (int i = 0; i < N / 2; ++i) acc[i] = fmaf(Q[j][i], fabsf((i & 2) ? fh[j] : fg[j]) * tsc[2 * (i >> 2) + (i & 1)], acc[i]);
       }
-#pragma unroll
-      for (int i = 0; i < N / 2; ++i) acc[i] = fmaf(Q[j][i], fabsf((i & 2) ? fh[j] : fg[j]) * tsc[2 * (i >> 2) + (i & 1)], acc[i]);
     }
   };
   auto waitp = [&](float(&Q)[NB][N / 2], int left) {
@@ -1526,7 +1560,11 @@ __device__ __forceinline__ void run_item_w8g2(const Args<2>& a, char* ring, uint
 #pragma unroll
       for (int rs = 0; rs < 2; ++rs)
 #pragma unroll
-        for (int jj = 0; jj < 2; ++jj) stg[(8 * nb + 2 * tq + jj - t0) * 16 + g + 8 * rs] = __float2bfloat16_rn(acc[4 * nb + 2 * rs + jj] * (X2_SFMA ? 64.f : 1.f));
+        for (int jj = 0; jj < 2; ++jj) {
+          const int n_tok = 8 * nb + 2 * tq + jj;
+          const float sc_epi = X2_G2_FIXED ? ((X2_SFMA ? 64.f : 1.f) * (1.f / float(X2_G2_FSCALE)) * ec->wt[n_tok]) : (X2_SFMA ? 64.f : 1.f);
+          stg[(n_tok - t0) * 16 + g + 8 * rs] = __float2bfloat16_rn(acc[4 * nb + 2 * rs + jj] * sc_epi);
+        }
     __syncwarp();
     const int n = t0 + (lane >> 1);
     if (n < N && n < enr)
