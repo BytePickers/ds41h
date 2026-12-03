@@ -339,6 +339,7 @@ C128_RSL_MINR = int(os.environ.get("ENG_C128_RSL_MINR", "33"))
 C128_RSL_MAXR = int(os.environ.get("ENG_C128_RSL_MAXR", "256"))
 C128_RSL_GRID = int(os.environ.get("ENG_C128_RSL_GRID", "264"))
 C128_RSF_MHC = os.environ.get("ENG_C128_RSF_MHC", "0") == "1"   # R7: fold Lamport RS sum into mhcf::k_frow_rsl (37/40 layers, bit-exact)
+C128_AG_SEP = os.environ.get("ENG_C128_AG_SEP", "0") == "1"     # R8: dedicated ag_stream for C128_AGF + mix_stream + defer ffn fmix past Router GEMM (bit-exact)
 MIX_ONE_BUCKET = os.environ.get("ENG_MIX_ONE_BUCKET", "0") == "1"   # production evicts a
     # mixed bucket every ~1.6 s per slot, LRU thrash over ~32 A sizes, and IMAs track evictions): ONE A bucket at the largest
     # row count (rnd(max_mixed_rows)) is carved once and never evicted; a step of R rows runs on a cached VIEW state over it
@@ -1271,6 +1272,8 @@ class Engine:
         self.tb_tail = WK.TableBuilder(stub_indexer=self.wants_stub_indexer)   # mixed steps: the tail rows' tables
         self.streams = [torch.cuda.Stream(device=d, priority=STREAM_PRIO) for d in self.devs]   # ENG_STREAM_PRIO
         self.side = [torch.cuda.Stream(device=d) for d in self.devs]
+        self.ag_stream = [torch.cuda.Stream(device=d, priority=STREAM_PRIO) for d in self.devs]
+        self.mix_stream = [torch.cuda.Stream(device=d) for d in self.devs]
         self.estream = [torch.cuda.Stream(device=d) for d in self.devs]     # Engram's token-only side work
         for d in self.devs:
             torch.cuda.synchronize(d)
@@ -2673,7 +2676,7 @@ class Engine:
         for ev in s.pop("pf_evs", []):
             torch.cuda.current_stream().wait_event(ev)
 
-    def _split_bd(self, r, s, k1a_rows, xn, lag, sc, bs, nw, out, ptok, pre, post, comb, fused=None, fold=None, fold_rsl=None):
+    def _split_bd(self, r, s, k1a_rows, xn, lag, sc, bs, nw, out, ptok, pre, post, comb, fused=None, fold=None, fold_rsl=None, defer_mix=False):
         """sp_layer split boundary (--mhc-split 1): K1a, K1b-out, K1b-mix (side), in 128-row chunks.
         fused = (x, res, post_in, comb_in, fn_f) with ENG_MHCF: the same boundary as kernels/mhc_fuse fa + fb_out + fb_mix
         (bit-identical; fa computes the collapse itself, so it takes lag too)."""
@@ -2702,13 +2705,17 @@ class Engine:
             cur = torch.cuda.current_stream()
             ev = torch.cuda.Event()
             ev.record(cur)
-            with torch.cuda.stream(self.side[r]):
-                self.side[r].wait_event(ev)
+            if C128_AG_SEP and defer_mix:
+                s["_defer_fmix"] = (ev, F, xn, R, fnf, sc, bs, pre, post, comb)
+                return
+            ms = self.mix_stream[r] if C128_AG_SEP else self.side[r]
+            with torch.cuda.stream(ms):
+                ms.wait_event(ev)
                 part = s["part_mhc"]
                 F.fmix(xn[:R], R, fnf, part, 0)
                 F.fb_mix(part, R, sc, bs, cfg.norm_eps, cfg.hc_eps, cfg.hc_iters, pre[:R], post[:R], comb[:R])
                 ev2 = torch.cuda.Event()
-                ev2.record(self.side[r])
+                ev2.record(ms)
             s["mix_ev"] = ev2
             return
         if MHCF and fused is not None and fused[4] is not None and self.mhcf is not None:
@@ -3094,7 +3101,8 @@ class Engine:
             self.hext.k1a(y[c0:c1], s["X"][c0:c1], s["a_post"][c0:c1], s["a_comb"][c0:c1], lw["ff"], s["xm2"][c0:c1], part)
         self._split_bd(r, s, k1, s["xm2"], s["a_pre"], lw["sf"], lw["bf"], lw["nf"], s["f"], s["ptok_own"], s["f_pre"],
                        s["f_post"], s["f_comb"], fused=(y, s["X"], s["a_post"], s["a_comb"], lw.get("ff_f"), lw["ff"]),
-                       fold=s.pop("fold_y", None))
+                       fold=s.pop("fold_y", None),
+                       defer_mix=bool(C128_AG_SEP and "agf_fl" in s and s.get("moe") == "raw"))
 
     def c1m(self):
         """ENG_C1_MEGA: the c1mega adapter (fpr/<C1M_PKG, default kernels/c1mega>/c1mega_eng.py), imported and built on first use.
@@ -3211,7 +3219,7 @@ class Engine:
             cur = torch.cuda.current_stream()
             ev0 = torch.cuda.Event()
             ev0.record(cur)                         # f ready (the FFN boundary is done)
-            sd = self.side[r]
+            sd = self.ag_stream[r] if C128_AG_SEP else self.side[r]
             with torch.cuda.stream(sd):
                 sd.wait_event(ev0)
                 self.cext.ag_push(s["f"].view(torch.uint8).view(R, D * 2), r, [x["gf"] for x in st],
@@ -3229,6 +3237,20 @@ class Engine:
                                s["logits"], s["ids"], s["wts"], s["route_row"], s["rtf_ws"], s["rtf_tk"], 1.5)
             return
         torch.mm(s["f"], lw["gate_w"].t(), out_dtype=torch.float32, out=s["logits"])
+        df = s.pop("_defer_fmix", None)
+        if df is not None:
+            _ev0, F_, xn_, R_, fnf_, sc_, bs_, pre_, post_, comb_ = df
+            ev_rg = torch.cuda.Event()
+            ev_rg.record(torch.cuda.current_stream())
+            ms = self.mix_stream[r]
+            with torch.cuda.stream(ms):
+                ms.wait_event(ev_rg)
+                part = s["part_mhc"]
+                F_.fmix(xn_[:R_], R_, fnf_, part, 0)
+                F_.fb_mix(part, R_, sc_, bs_, self.mcfg.norm_eps, self.mcfg.hc_eps, self.mcfg.hc_iters, pre_[:R_], post_[:R_], comb_[:R_])
+                ev2 = torch.cuda.Event()
+                ev2.record(ms)
+            s["mix_ev"] = ev2
         if self._agrt(s):           # ENG_C1_AGRT: the top-k runs inside the AG kernel (p_ag)
             return
         if self.cfg.router_pack3:   # the valid-row mask in-kernel (same bytes; -2 launches per layer)
@@ -3973,7 +3995,7 @@ class Engine:
         pend = []
         for r in (range(W) if ranks is None else ranks):
             with torch.cuda.device(self.devs[r]):
-                for sx in (self.streams[r], self.side[r], self.estream[r]):
+                for sx in (self.streams[r], self.side[r], self.ag_stream[r], self.mix_stream[r], self.estream[r]):
                     e = torch.cuda.Event()
                     e.record(sx)
                     pend.append((r, e))

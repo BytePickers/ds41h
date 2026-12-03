@@ -72,6 +72,9 @@
 #ifndef X2_EARLY_ARR
 #define X2_EARLY_ARR 0  // R8: arrive on empty mbar right after wg_wait<0>() before final fold (when !X2_ASC / X2_G2_FIXED)
 #endif
+#ifndef X2_GQ8_FAST
+#define X2_GQ8_FAST 1  // R8: k_gather_q8 skips tok<0 padding zero-writes (inv=0, img only holds finite e4m3) + st_cs_v4
+#endif
 #ifndef X2_ABL
 #define X2_ABL 0  // W4A8 timing ablations (results invalid): 1 no wgmma (dequant + fold only), 2 no fold (wgmma only),
                  // 3 no dequant (raw words as A), 4 no scale extraction (constant scales)
@@ -1881,6 +1884,9 @@ __global__ void __launch_bounds__(256) k_gather_q8(const char* __restrict__ qtok
     }
     const int n = j - sbase[lo], np = sbase[lo + 1] - sbase[lo], tok = ecs[lo].tok[n];
     if (lane == 0) ecs[lo].inv[n] = (tok >= 0) ? stok[tok] : 0.f;
+    if constexpr (X2_GQ8_FAST) {
+      if (tok < 0) continue;
+    }
     const size_t dst_row = (size_t)(n >> 3) * 1024 + (size_t)(n & 7) * 128 + (size_t)c8 * 16;
     char* dbase = img + (size_t)sbase[lo] * D + dst_row;
     const size_t slab_stride = (size_t)np * 128;
@@ -1890,7 +1896,12 @@ __global__ void __launch_bounds__(256) k_gather_q8(const char* __restrict__ qtok
 #pragma unroll
       for (int sl = 0; sl < 40; sl += 4) {
         const int s = sl + w4;
-        *(uint4*)(dbase + (size_t)s * slab_stride) = __ldg((const uint4*)(qrow + (size_t)s * 128));
+        const uint4 v = __ldg((const uint4*)(qrow + (size_t)s * 128));
+        void* dp = dbase + (size_t)s * slab_stride;
+        if constexpr (X2_GQ8_FAST)
+          st_cs_v4(dp, v);
+        else
+          *(uint4*)dp = v;
       }
     } else {
       const uint4 zero = make_uint4(0u, 0u, 0u, 0u);

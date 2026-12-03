@@ -451,6 +451,14 @@ __global__ void __launch_bounds__(THR) k_tp_rsl(const float4* __restrict__ part,
 // owner's slot; the owner combines its own rows locally, polls the 3 peers' 16-B chunks until no bf16 half is the
 // sentinel 0x8000, sums the 4 sources in fp32 rank order (k_rs_sumv's statements), writes out and resets its slots.
 // lbuf[s] = rank s's slots [2][W][R][H] bf16, filled with -0.0.
+__device__ __forceinline__ uint4 ld_cs_v4(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ void st_wt_v4(void* p, uint4 v) {
+  asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
 __device__ __forceinline__ uint4 combine16(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                            const __nv_bfloat16* __restrict__ sh, int t, int H, int d0) {
   int sl[6];
@@ -461,7 +469,7 @@ __device__ __forceinline__ uint4 combine16(const __nv_bfloat16* __restrict__ Y, 
   for (int q = 0; q < 8; ++q) acc[q] = 0.f;
   uint4 v[6];
 #pragma unroll
-  for (int k = 0; k < 6; ++k) v[k] = sl[k] >= 0 ? *(const uint4*)(Y + (size_t)sl[k] * H + d0) : make_uint4(0, 0, 0, 0);
+  for (int k = 0; k < 6; ++k) v[k] = sl[k] >= 0 ? ld_cs_v4(Y + (size_t)sl[k] * H + d0) : make_uint4(0, 0, 0, 0);
 #pragma unroll
   for (int k = 0; k < 6; ++k) {
     const __nv_bfloat162* h = (const __nv_bfloat162*)&v[k];
@@ -546,7 +554,7 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl(const __nv_bfloat16* __restri
   __syncthreads();
   if (threadIdx.x == 0) tick[blockIdx.x] += 1u;
 }
-// R7: remote-only Lamport combine+push (paired with mhcf::k_frow_rsl, which polls peers + sums local combine16 + runs mHC boundary)
+// R8: remote-only Lamport combine+push with 3-peer parallel NVLink CTA partitioning (blockIdx.x / nc) + ld.cs + st.wt (bit-exact)
 __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                                         const __nv_bfloat16* __restrict__ sh, int R, int H, int rank, LPeersB p,
                                                         unsigned* __restrict__ tick, const unsigned char* __restrict__ gr) {
@@ -555,16 +563,34 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __r
   if (threadIdx.x == 0) par_s = tick[blockIdx.x] & 1u;
   __syncthreads();
   const int par = (int)par_s, per = H / 8, n16 = R * per;
-  const int nth = gridDim.x * THR, tid = blockIdx.x * THR + threadIdx.x;
-  for (int d = 1; d < W; ++d) {   // push only the other ranks' real rows (own rank combined in mhcf::k_frow_rsl)
+  if (gridDim.x >= (W - 1) && (gridDim.x % (W - 1)) == 0) {
+    const int nc = gridDim.x / (W - 1);
+    const int d = 1 + (blockIdx.x / nc);
+    const int b = blockIdx.x % nc;
     const int s = (rank + d) % W;
     uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
+    const int nth = nc * THR, tid = b * THR + threadIdx.x;
     for (int i = tid; i < n16; i += nth) {
-      const int t = s * R + i / per;
+      const int row = i / per, col = i - row * per;
+      const int t = s * R + row;
       if (!real_row(gr, t)) continue;
-      uint4 o = combine16(Y, slotmap, sh, t, H, (i % per) * 8);
+      uint4 o = combine16(Y, slotmap, sh, t, H, col * 8);
       o.x = nzh2(o.x), o.y = nzh2(o.y), o.z = nzh2(o.z), o.w = nzh2(o.w);
-      dst[i] = o;
+      st_wt_v4(&dst[i], o);
+    }
+  } else {
+    const int nth = gridDim.x * THR, tid = blockIdx.x * THR + threadIdx.x;
+    for (int d = 1; d < W; ++d) {
+      const int s = (rank + d) % W;
+      uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
+      for (int i = tid; i < n16; i += nth) {
+        const int row = i / per, col = i - row * per;
+        const int t = s * R + row;
+        if (!real_row(gr, t)) continue;
+        uint4 o = combine16(Y, slotmap, sh, t, H, col * 8);
+        o.x = nzh2(o.x), o.y = nzh2(o.y), o.z = nzh2(o.z), o.w = nzh2(o.w);
+        st_wt_v4(&dst[i], o);
+      }
     }
   }
   __syncthreads();
