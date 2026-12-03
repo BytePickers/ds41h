@@ -46,6 +46,55 @@ from dataclasses import dataclass, field
 
 import torch
 
+# R7 boot speedup (FPR_FAST_SO_LOAD=1, default on): skip ninja/nvcc subprocesses when a prebuilt .so is strictly newer
+# than all listed sources and every -D macro in extra_(cuda_)cflags matches build.ninja. Falls back to stock load() on
+# any mismatch or missing file. Cuts ~30 serial ninja no-op checks (~45-60 s) down to < 1 s.
+if os.environ.get("FPR_FAST_SO_LOAD", "1") == "1":
+    import importlib.util as _ilu
+    import torch.utils.cpp_extension as _tce
+    if not getattr(_tce.load, "_fpr_fast_wrapped", False):
+        _orig_tce_load = _tce.load
+
+        def _fpr_fast_load(name, sources, extra_cflags=None, extra_cuda_cflags=None, extra_ldflags=None,
+                           extra_include_paths=None, build_directory=None, verbose=False, with_cuda=None,
+                           is_python_module=True, is_standalone=False, keep_intermediates=True):
+            try:
+                if build_directory and not is_standalone:
+                    so = os.path.join(build_directory, f"{name}.so")
+                    ninja_f = os.path.join(build_directory, "build.ninja")
+                    if os.path.isfile(so) and os.path.isfile(ninja_f):
+                        srcs = [sources] if isinstance(sources, (str, os.PathLike)) else list(sources)
+                        if srcs and all(os.path.isfile(s) for s in srcs):
+                            so_mt = os.path.getmtime(so)
+                            if so_mt >= max(os.path.getmtime(s) for s in srcs):
+                                defs = [f for f in (list(extra_cflags or []) + list(extra_cuda_cflags or []))
+                                        if isinstance(f, str) and f.startswith("-D")]
+                                ok = True
+                                if defs:
+                                    ntxt = open(ninja_f, errors="ignore").read()
+                                    ok = all(d in ntxt for d in defs)
+                                if ok:
+                                    if not is_python_module:
+                                        return None
+                                    if name in sys.modules and getattr(sys.modules[name], "__file__", None) == so:
+                                        return sys.modules[name]
+                                    spec = _ilu.spec_from_file_location(name, so)
+                                    if spec is not None and spec.loader is not None:
+                                        mod = _ilu.module_from_spec(spec)
+                                        sys.modules[name] = mod
+                                        spec.loader.exec_module(mod)
+                                        return mod
+            except Exception:
+                pass
+            return _orig_tce_load(name, sources, extra_cflags=extra_cflags, extra_cuda_cflags=extra_cuda_cflags,
+                                  extra_ldflags=extra_ldflags, extra_include_paths=extra_include_paths,
+                                  build_directory=build_directory, verbose=verbose, with_cuda=with_cuda,
+                                  is_python_module=is_python_module, is_standalone=is_standalone,
+                                  keep_intermediates=keep_intermediates)
+
+        _fpr_fast_load._fpr_fast_wrapped = True
+        _tce.load = _fpr_fast_load
+
 PHYS = os.environ.get("PHYS_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (os.path.join(PHYS, "serve"), os.path.join(PHYS, "kernels/sp_layer"), os.path.join(PHYS, "kernels/moe_stream"),

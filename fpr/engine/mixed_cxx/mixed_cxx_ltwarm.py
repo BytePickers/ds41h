@@ -97,10 +97,13 @@ def aten_sweep(E, sites_ms: dict, ms_bucket: list[int], W: int) -> tuple[int, in
     top = max(top, max(ms_bucket))   # m_set already holds W * rows -- the old W * max() swept to 4x the
                                      # largest possible call (37,888 vs 9,472 / 13,568 rows): 10,240 M, 23 s of startup)
     msw = m_sweep(top)
-    n_calls = 0
-    for r, d in enumerate(E.devs):
+    par = os.environ.get("FPR_LT_PAR", "1") == "1" and len(E.devs) > 1
+
+    def _run_dev(r_d):
+        r, d = r_d
         dev = torch.device(d)
         t_dev = time.perf_counter()
+        calls = 0
         with torch.cuda.device(dev), torch.cuda.stream(E.streams[r]):
             for (b, n, k, lda, ldw, ldy, sa, sw, sy, of), _ms in todo:
                 w = torch.zeros(n, k, dtype=torch.bfloat16, device=dev)
@@ -111,12 +114,20 @@ def aten_sweep(E, sites_ms: dict, ms_bucket: list[int], W: int) -> tuple[int, in
                         torch.mm(a, w.t(), out_dtype=torch.float32)
                     else:
                         torch.mm(a, w.t())
-                    n_calls += 1
+                    calls += 1
                 del a_big, w
             torch.cuda.synchronize(dev)
             torch.cuda.empty_cache()     # hand the sweep's operand / output segments back before serving: no
                                          # sweep-sized cached blocks left to fragment the prefill allocations
         print(f"mixed_cxx_ltwarm: ATen sweep dev {dev.index}: {len(todo)} sites x {len(msw)} M in {time.perf_counter() - t_dev:.2f} s", flush=True)
+        return calls
+
+    if par:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(E.devs)) as ex:
+            n_calls = sum(ex.map(_run_dev, list(enumerate(E.devs))))
+    else:
+        n_calls = sum(_run_dev(x) for x in enumerate(E.devs))
     return len(todo), n_calls
 
 
@@ -283,7 +294,10 @@ def _setup(drv) -> None:
             print(f"mixed_cxx_ltwarm: {entry}: no recorded site shapes: not warmed", flush=True)
             continue
         arr = (Shape * len(sh))(*[Shape(*x[:10], x[10], 0) for x in sh])
-        for r, d in enumerate(E.devs):
+        par_lt = os.environ.get("FPR_LT_PAR", "1") == "1" and len(E.devs) > 1
+
+        def _warm_rank(r_d):
+            r, d = r_d
             ss = [E.streams[r]]
             if getattr(E, "side", None) is not None:
                 ss.append(E.side[r])
@@ -294,7 +308,16 @@ def _setup(drv) -> None:
             with torch.cuda.device(dev), torch.cuda.stream(E.streams[r]):
                 k = fn(dev, arr, len(sh), sp, len(ss))
                 torch.cuda.synchronize(dev)
-            drv.n[f"lt_warm_{entry}_r{r}"] = k
+            return r, k
+
+        if par_lt:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(E.devs)) as ex:
+                for r, k in ex.map(_warm_rank, list(enumerate(E.devs))):
+                    drv.n[f"lt_warm_{entry}_r{r}"] = k
+        else:
+            for r, k in (_warm_rank(x) for x in enumerate(E.devs)):
+                drv.n[f"lt_warm_{entry}_r{r}"] = k
         print(f"mixed_cxx_ltwarm: {entry}: {len(sites)} site shapes x {len(ms)} M = {len(sh)} keys per rank", flush=True)
         if SWEEP:
             t1 = time.perf_counter()
