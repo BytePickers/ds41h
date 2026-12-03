@@ -284,7 +284,7 @@ Status NativeWorker::dispatch_(const StepInput& in, StepHandle** h) {
       return Status::INTERNAL;
     }
     auto t0 = Clk::now();
-    ++pybody_;   // P1: an embedded step's Python body may change view sources
+    const uint64_t bep0 = h_ != nullptr ? fpr_eh_buckets_epoch(h_) : 0;
     flush_touches_("embedded");   // the hits' LRU / _busy touches before this body's own bucket() calls
     if (flush_lazy_(&err_) != Status::OK) return Status::INTERNAL;   // Python learns the queued admissions first
     if (nd_->embedded_begin(host, &err_) != Status::OK) return Status::INTERNAL;
@@ -305,6 +305,8 @@ Status NativeWorker::dispatch_(const StepInput& in, StepHandle** h) {
       err_ = "post-embedded publication failed";
       return Status::INTERNAL;
     }
+    // P1: only invalidate ens_cache_ if the embedded step actually moved buckets_epoch (view_sig_ still checks every hit)
+    if (h_ == nullptr || fpr_eh_buckets_epoch(h_) != bep0) ++pybody_;
   }
   *h = reinterpret_cast<StepHandle*>(hh.release());   // StepHandle is opaque: each worker casts its own type through it
   return Status::OK;
