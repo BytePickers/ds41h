@@ -115,7 +115,13 @@
 #define MX_SPOL 1  // GEMM1 scale boxes: 0 evict_first, 1 evict_normal, 2 evict_last
 #endif
 #ifndef MX_L2P_W
-#define MX_L2P_W 3  // TMA L2 promotion for weights (w13/w2): 0 NONE, 1 64B, 2 128B, 3 256B
+#define MX_L2P_W 3  // TMA L2 promotion default for weights: 0 NONE, 1 64B, 2 128B, 3 256B
+#endif
+#ifndef MX_L2P_W1
+#define MX_L2P_W1 MX_L2P_W  // GEMM1 w13 TMA L2 promotion (0 = NONE avoids L2 thrashing)
+#endif
+#ifndef MX_L2P_W2
+#define MX_L2P_W2 MX_L2P_W  // GEMM2 w2 TMA L2 promotion (3 = 256B best for GEMM2)
 #endif
 #ifndef MX_L2P_S
 #define MX_L2P_S 3  // TMA L2 promotion for scales (s13): 0 NONE, 1 64B, 2 128B, 3 256B
@@ -1863,8 +1869,8 @@ void gemm1(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tenso
   a.prof = prof.has_value() ? (unsigned long long*)prof->data_ptr() : nullptr;
   a.km[0] = 4u, a.km[1] = 1u << 30, a.km[2] = 1u << 23, a.km[3] = 0u, a.km[4] = 1u << 24, a.km[5] = 1u << 16, a.km[6] = 1u << 8;
   const uint64_t rows = (uint64_t)w13.size(0) * 1152;
-  a.tmw = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 128, C::BR, CU_TENSOR_MAP_SWIZZLE_128B, MX_L2P_W);
-  a.tmw64 = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 64, C::BR, CU_TENSOR_MAP_SWIZZLE_64B, MX_L2P_W);
+  a.tmw = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 128, C::BR, CU_TENSOR_MAP_SWIZZLE_128B, MX_L2P_W1);
+  a.tmw64 = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 64, C::BR, CU_TENSOR_MAP_SWIZZLE_64B, MX_L2P_W1);
   a.tms = tmap2d(s13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, C::BR, CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_S);
   launch<1>(a, grid, w13.get_device());
 }
@@ -1882,7 +1888,7 @@ void gemm2(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor 
   a.h8 = (char*)himg.data_ptr(), a.hsc = X2_W8G2 ? hsc.data_ptr<float>() : nullptr;
   a.km[0] = 4u, a.km[1] = 1u << 30, a.km[2] = 1u << 23, a.km[3] = 0u, a.km[4] = 1u << 24, a.km[5] = 1u << 16, a.km[6] = 1u << 8;
   a.tmw = tmap2d(w2.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT16, 2, IR / 4, (uint64_t)w2.size(0) * D, 48, C::BR,
-                 CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_W);
+                 CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_W2);
   launch<2>(a, grid, w2.get_device());
 }
 

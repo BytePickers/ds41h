@@ -54,6 +54,7 @@ if os.environ.get("FPR_FAST_SO_LOAD", "1") == "1":
     import torch.utils.cpp_extension as _tce
     if not getattr(_tce.load, "_fpr_fast_wrapped", False):
         _orig_tce_load = _tce.load
+        _fpr_so_cache: dict[str, object] = {}
 
         def _fpr_fast_load(name, sources, extra_cflags=None, extra_cuda_cflags=None, extra_ldflags=None,
                            extra_include_paths=None, build_directory=None, verbose=False, with_cuda=None,
@@ -76,13 +77,13 @@ if os.environ.get("FPR_FAST_SO_LOAD", "1") == "1":
                                 if ok:
                                     if not is_python_module:
                                         return None
-                                    if name in sys.modules and getattr(sys.modules[name], "__file__", None) == so:
-                                        return sys.modules[name]
+                                    if so in _fpr_so_cache:
+                                        return _fpr_so_cache[so]
                                     spec = _ilu.spec_from_file_location(name, so)
                                     if spec is not None and spec.loader is not None:
                                         mod = _ilu.module_from_spec(spec)
-                                        sys.modules[name] = mod
                                         spec.loader.exec_module(mod)
+                                        _fpr_so_cache[so] = mod
                                         return mod
             except Exception:
                 pass
@@ -3556,7 +3557,8 @@ class Engine:
                 d["MX_U2"] = MOE_X2_U2
             for ek, dk in (("ENG_MOE_X2_W8_PIPE", "MX_W8_PIPE"), ("ENG_MOE_X2_G2_EARLY", "MX_G2_EARLY"),
                            ("ENG_MOE_X2_PF1", "MX_PF1"), ("ENG_MOE_X2_PF2", "MX_PF2"),
-                           ("ENG_MOE_X2_L2P_W", "MX_L2P_W"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
+                           ("ENG_MOE_X2_L2P_W", "MX_L2P_W"), ("ENG_MOE_X2_L2P_W1", "MX_L2P_W1"),
+                           ("ENG_MOE_X2_L2P_W2", "MX_L2P_W2"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
                            ("ENG_MOE_X2_SPOL", "MX_SPOL"), ("ENG_MOE_X2_YCS", "MX_YCS"),
                            ("ENG_MOE_X2_NWG2", "MX_NWG2"), ("ENG_MOE_X2_DYN", "MX_DYN"),
                            ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1")):

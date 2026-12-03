@@ -153,7 +153,8 @@ def x2_ext():
                        ("ENG_MOE_X2_MMA2", "MX_MMA2"), ("ENG_MOE_X2_U2", "MX_U2"),
                        ("ENG_MOE_X2_W8_PIPE", "MX_W8_PIPE"), ("ENG_MOE_X2_G2_EARLY", "MX_G2_EARLY"),
                        ("ENG_MOE_X2_PF1", "MX_PF1"), ("ENG_MOE_X2_PF2", "MX_PF2"),
-                       ("ENG_MOE_X2_L2P_W", "MX_L2P_W"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
+                       ("ENG_MOE_X2_L2P_W", "MX_L2P_W"), ("ENG_MOE_X2_L2P_W1", "MX_L2P_W1"),
+                       ("ENG_MOE_X2_L2P_W2", "MX_L2P_W2"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
                        ("ENG_MOE_X2_SPOL", "MX_SPOL"), ("ENG_MOE_X2_YCS", "MX_YCS"),
                        ("ENG_MOE_X2_NWG2", "MX_NWG2"), ("ENG_MOE_X2_DYN", "MX_DYN"),
                        ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1")):
