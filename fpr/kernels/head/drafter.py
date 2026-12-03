@@ -149,7 +149,9 @@ def x2_ext():
             sys.path.insert(0, kdir)
         from moe_x2 import moe_x2 as X2
         d = {"X2_W8": "1", "X2_PRE": "0", "X2_ASC": "0", "X2_FASTEPI": "1", "X2_SLDS": "1"}
-        for ek, dk in (("ENG_MOE_X2_NS2", "MX_NS2"),
+        if os.environ.get("ENG_MOE_X2_W8G2", "0") == "1":
+            d["X2_W8G2"] = "1"
+        for ek, dk in (("ENG_MOE_X2_G2CH", "X2_G2CH"), ("ENG_MOE_X2_NS2", "MX_NS2"),
                        ("ENG_MOE_X2_MMA2", "MX_MMA2"), ("ENG_MOE_X2_U2", "MX_U2"),
                        ("ENG_MOE_X2_W8_PIPE", "MX_W8_PIPE"), ("ENG_MOE_X2_G2_EARLY", "MX_G2_EARLY"),
                        ("ENG_MOE_X2_PF1", "MX_PF1"), ("ENG_MOE_X2_PF2", "MX_PF2"),
@@ -157,7 +159,11 @@ def x2_ext():
                        ("ENG_MOE_X2_L2P_W2", "MX_L2P_W2"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
                        ("ENG_MOE_X2_SPOL", "MX_SPOL"), ("ENG_MOE_X2_YCS", "MX_YCS"),
                        ("ENG_MOE_X2_NWG2", "MX_NWG2"), ("ENG_MOE_X2_DYN", "MX_DYN"),
-                       ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1")):
+                       ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1"),
+                       ("ENG_MOE_X2_G2_FIXED", "X2_G2_FIXED"), ("ENG_MOE_X2_G2_FSCALE", "X2_G2_FSCALE"),
+                       ("ENG_MOE_X2_G2_MAXN", "X2_G2_MAXN"), ("ENG_MOE_X2_G2_PS", "X2_G2_PS"),
+                       ("ENG_MOE_X2_G1_PTH128", "X2_G1_PTH128"), ("ENG_MOE_X2_G1_CREG", "X2_G1_CREG"),
+                       ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR")):
             v = os.environ.get(ek, "").strip()
             if v:
                 d[dk] = v
@@ -686,9 +692,11 @@ class DraftRank:
         if HSD_MOE_X2 and 192 <= Tall <= 1365:
             xm = x2_ext()
             asc = m["x2ctr"].view(torch.float32)
+            hnsl = m["himg"].numel() // 1152
+            hsc = m["himg"][hnsl * 576: hnsl * 576 + hnsl * 80].view(torch.float32) if os.environ.get("ENG_MOE_X2_W8G2", "0") == "1" else asc
             xm.gather_w8(fall, m["ecs"], m["counts"], m["img"], asc, 0)
-            xm.gemm1(B["w13"], B["s13"], m["ecs"], m["counts"], m["img"], m["himg"], m["x2ctr"], asc, asc, 0)
-            xm.gemm2(B["w2"], B["s2"], m["ecs"], m["counts"], m["himg"], m["Y"], m["x2ctr"], asc, 0)
+            xm.gemm1(B["w13"], B["s13"], m["ecs"], m["counts"], m["img"], m["himg"], m["x2ctr"], asc, hsc, 0)
+            xm.gemm2(B["w2"], B["s2"], m["ecs"], m["counts"], m["himg"], m["Y"], m["x2ctr"], hsc, 0)
         else:
             e4.prepr6(fall, m["ecs"], m["counts"], m["img"], m["ptok"], m["inv"], m["sms"])
             e4.gemm1r(B["w13"], B["s13"], m["ecs"], m["t1"], m["counts"], m["img"], m["himg"], 0)

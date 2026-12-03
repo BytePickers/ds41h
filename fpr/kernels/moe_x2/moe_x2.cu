@@ -48,6 +48,30 @@
 #ifndef X2_G2_FSCALE
 #define X2_G2_FSCALE 4  // integer fixed pre-scale for silu(gt)*up -> e4m3 (4 maps [-100,100] -> [-400,400] within [-448,448])
 #endif
+#ifndef X2_G2_MAXN
+#define X2_G2_MAXN 32  // max n_pad taking CH=X2_G2CH in W4A8 GEMM2 (48 fits SS=2 with X2_G2_FIXED=1)
+#endif
+#ifndef X2_G2_PS
+#define X2_G2_PS X2_PS  // accumulator sets in flight in stage_w8g2 (1 or 2)
+#endif
+#ifndef X2_G1_PS_MAXN
+#define X2_G1_PS_MAXN 32  // max n_pad taking PS=X2_PS in W4A8 GEMM1 (48 with X2_G1_PTH128=1)
+#endif
+#ifndef X2_G2_PS_MAXN
+#define X2_G2_PS_MAXN 32  // max n_pad taking PS=X2_G2_PS in W4A8 GEMM2
+#endif
+#ifndef X2_G1_PTH128
+#define X2_G1_PTH128 0  // R8: GEMM1 1 producer warpgroup (PTH=128) with setmaxnreg.dec 24 / setmaxnreg.inc X2_G1_CREG
+#endif
+#ifndef X2_G1_CREG
+#define X2_G1_CREG 152  // R8: consumer register target for GEMM1 when X2_G1_PTH128=1 (152 or 160)
+#endif
+#ifndef X2_G2_PTH128
+#define X2_G2_PTH128 0  // R8: GEMM2 1 producer warpgroup (PTH=128) with setmaxnreg.dec 32 / setmaxnreg.inc 112 (+16 regs/consumer)
+#endif
+#ifndef X2_EARLY_ARR
+#define X2_EARLY_ARR 0  // R8: arrive on empty mbar right after wg_wait<0>() before final fold (when !X2_ASC / X2_G2_FIXED)
+#endif
 #ifndef X2_ABL
 #define X2_ABL 0  // W4A8 timing ablations (results invalid): 1 no wgmma (dequant + fold only), 2 no fold (wgmma only),
                  // 3 no dequant (raw words as A), 4 no scale extraction (constant scales)
@@ -230,7 +254,7 @@ struct Cfg<1> {  // GEMM1: K = 5120 = 80 k64 steps; rows: per warpgroup 32 gate 
   static constexpr int KSP = MX_KS1 ? 2 : 1;  // K-split pairs
   static constexpr int NWG = MX_KS1 ? 4 : MX_NWG1, RWG = NWG / KSP, NCW = 4 * NWG, BR = 32 * RWG, Q = IR / BR, KB = 80;
   static constexpr int XB = MX_KS1 ? 256 * 8 * 4 : (X2_W8 && X2_W8G2 && !X2_G2_FIXED) ? 4 * 4 * NMAX * 4 : 0;  // pair hand-off / W8G2 amax
-  static constexpr int PTH = MX_KS1 ? 128 : 32;        // producer threads
+  static constexpr int PTH = (MX_KS1 || (X2_G1_PTH128 && MX_NWG1 == 3)) ? 128 : 32;        // producer threads
   static constexpr int OFF_B = 0, B_BYTES = MX_B1;
   static constexpr int OFF_A = B_BYTES, A_BYTES = 8 * 2 * BR * 32;  // 8 k64 x (gate + up) x BR rows x 32 B
   static constexpr int OFF_S = OFF_A + A_BYTES, S_BYTES = 2 * BR * 16;
@@ -250,9 +274,9 @@ struct Cfg<1> {  // GEMM1: K = 5120 = 80 k64 steps; rows: per warpgroup 32 gate 
 };
 template <>
 struct Cfg<2> {  // GEMM2: K = 576 = 9 k64 steps; rows: 64 per warpgroup
-  static constexpr int KSP = 1, XB = 0, PTH = 32;
+  static constexpr int KSP = 1, XB = 0, PTH = (X2_G2_PTH128 && MX_NWG2 == 4) ? 128 : 32;
   static constexpr int NWG = MX_NWG2, RWG = NWG, NCW = 4 * NWG, BR = 64 * NWG, Q = D / BR, KB = 9;
-  static constexpr int OFF_B = 0, B_BYTES = X2_W8G2 ? (X2_G2CH == 9 ? 9 * 32 * 64 : 3 * NMAX * 64)
+  static constexpr int OFF_B = 0, B_BYTES = X2_W8G2 ? (X2_G2CH == 9 ? 9 * X2_G2_MAXN * 64 : 3 * NMAX * 64)
                                                      : (9 * MX_NS2 > 3 * NMAX ? 9 * MX_NS2 : 3 * NMAX) * 128;
   static constexpr int OFF_A = (B_BYTES + 1023) / 1024 * 1024,
                        A_BYTES = ((X2_W8G2 && X2_G2CH == 3) || (!X2_W8G2 && MX_NS2 == 0)) ? BR * 96 : BR * (IR / 2);
@@ -262,7 +286,7 @@ struct Cfg<2> {  // GEMM2: K = 576 = 9 k64 steps; rows: 64 per warpgroup
   static constexpr int STAGE = (OFF_H + 64 + 1023) / 1024 * 1024;
   static constexpr int STG = NCW * 512;  // per warp: bf16 Y staging [16 tokens][16 rows]
   static constexpr int SREQ = MX_S2;
-  __host__ __device__ static constexpr int ch(int n) { return X2_W8G2 ? (n <= 32 ? X2_G2CH : 3) : (n <= MX_NS2 ? 9 : 3); }
+  __host__ __device__ static constexpr int ch(int n) { return X2_W8G2 ? (n <= X2_G2_MAXN ? X2_G2CH : 3) : (n <= MX_NS2 ? 9 : 3); }
   static_assert(D % BR == 0, "GEMM2 config");
 };
 struct Plan {  // in SMEM, identical in every CTA
@@ -902,12 +926,18 @@ struct W8 {  // GEMM2 (X2_W8G2): accumulator sets in flight
 template <int N>
 struct W8G1 {  // GEMM1: k64 steps per wgmma group (GS), k32 blocks per group (NB = 2 GS), groups in flight (PS)
   static constexpr int GS = (X2_GS == 2 && N <= 16) ? 2 : 1, NB = 2 * GS;
-  static constexpr int PS = N <= 32 ? X2_PS : 1;
+  static constexpr int PS = N <= X2_G1_PS_MAXN ? X2_PS : 1;
   static_assert(!MX_KS1, "W4A8 GEMM1: 12 consumer warps (MX_KS1 measured no better)");
+};
+template <int N>
+struct W8G2Cfg {  // GEMM2 (X2_W8G2): k64 steps per wgmma group (GS) and accumulator sets in flight (PS)
+  static constexpr int GS = (X2_GS == 2 && N <= 16) ? 2 : 1, NB = 2 * GS;
+  static constexpr int PS = N <= X2_G2_PS_MAXN ? X2_G2_PS : 1;
 };
 template <int N, int CH>
 __device__ __forceinline__ void stage_w8(const Args<1>& a, const char* st, int ch, float (&acc)[N / 2],
-                                         float (&P)[W8G1<N>::PS][W8G1<N>::NB][N / 2], int c, int t, long long& tdep) {
+                                         float (&P)[W8G1<N>::PS][W8G1<N>::NB][N / 2], int c, int t, long long& tdep,
+                                         uint64_t* empty_s) {
   using C = Cfg<1>;
   constexpr int PS = W8G1<N>::PS, GS = W8G1<N>::GS, NB = W8G1<N>::NB, NG = CH / GS;
   static_assert(CH % GS == 0, "groups");
@@ -1036,11 +1066,18 @@ __device__ __forceinline__ void stage_w8(const Args<1>& a, const char* st, int c
       for (int j = 0; j < NB; ++j) pg[j] = cg[j], ph[j] = chh[j];
     } else {
       waitp(P[0], 0);
+      if constexpr (X2_EARLY_ARR && !X2_ASC) {
+        if (gi == NG - 1) { __syncwarp(); if (lane == 0) mbar_arrive(smem_u32(empty_s)); }
+      }
       fold(P[0], cg, chh, j0);
     }
   }
   if constexpr (PS == 2) {
     waitp(P[(NG - 1) % PS], 0);
+    if constexpr (X2_EARLY_ARR && !X2_ASC) {
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(empty_s));
+    }
     fold(P[(NG - 1) % PS], pg, ph, (NG - 1) * NB);
   }
 }
@@ -1309,10 +1346,12 @@ __device__ __forceinline__ void run_item_w8(const Args<1>& a, char* ring, uint64
       if constexpr (X2_LOOP)
         stage_w8_loop<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, c, t, pf[1]);
       else
-        stage_w8<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, P, c, t, pf[1]);
+        stage_w8<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, P, c, t, pf[1], empty + s);
       if (X2_PROF) pf[2] += CH, pf[3] += clock64() - ts0;
-      __syncwarp();
-      if (lane == 0) mbar_arrive(smem_u32(empty + s));
+      if constexpr (!(X2_EARLY_ARR && !X2_ASC && !X2_LOOP)) {
+        __syncwarp();
+        if (lane == 0) mbar_arrive(smem_u32(empty + s));
+      }
       itl += KSP;
     }
   }
@@ -1432,10 +1471,11 @@ __device__ __forceinline__ void run_item_w8(const Args<1>& a, char* ring, uint64
 // epilogue), the same ALU-pipe relief as GEMM1 (X2_SFMA / X2_KREG / X2_GS)
 template <int N, int CH>
 __device__ __forceinline__ void stage_w8g2(const Args<2>& a, const char* st, int ch, float (&acc)[N / 2],
-                                           float (&P)[W8G1<N>::PS][W8G1<N>::NB][N / 2], int c, int t) {
+                                           float (&P)[W8G2Cfg<N>::PS][W8G2Cfg<N>::NB][N / 2], int c, int t,
+                                           uint64_t* empty_s) {
   using C = Cfg<2>;
-  constexpr int PS = W8G1<N>::PS, NB = W8G1<N>::NB, GS = (CH % W8G1<N>::GS == 0) ? W8G1<N>::GS : 1, RB = CH == 9 ? IR / 2 : 96;
-  static_assert(NB == 2 * W8G1<N>::GS, "blocks per group");
+  constexpr int PS = W8G2Cfg<N>::PS, NB = W8G2Cfg<N>::NB, GS = (CH % W8G2Cfg<N>::GS == 0) ? W8G2Cfg<N>::GS : 1, RB = CH == 9 ? IR / 2 : 96;
+  static_assert(NB == 2 * W8G2Cfg<N>::GS, "blocks per group");
   const int w = t >> 5, lane = t & 31, g = lane >> 2, tq = lane & 3, lr = lane & 7, mi = lane >> 3;
   const uint32_t aB = smem_u32(st), aA = aB + C::OFF_A;
   const unsigned dlo0 = ((aB + C::OFF_B) & 0x3FFFFu) >> 4;
@@ -1522,11 +1562,18 @@ __device__ __forceinline__ void stage_w8g2(const Args<2>& a, const char* st, int
       for (int j = 0; j < NB; ++j) pg[j] = cg[j], ph[j] = chh[j];
     } else {
       waitp(P[0], 0);
+      if constexpr (X2_EARLY_ARR && X2_G2_FIXED) {
+        if (gi == NG - 1) { __syncwarp(); if (lane == 0) mbar_arrive(smem_u32(empty_s)); }
+      }
       fold(P[0], cg, chh, j0, NBG);
     }
   }
   if constexpr (PS == 2) {
     waitp(P[(NG - 1) % PS], 0);
+    if constexpr (X2_EARLY_ARR && X2_G2_FIXED) {
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(empty_s));
+    }
     fold(P[(NG - 1) % PS], pg, ph, (NG - 1) * NBG, NBG);
   }
 }
@@ -1540,13 +1587,15 @@ __device__ __forceinline__ void run_item_w8g2(const Args<2>& a, char* ring, uint
   float acc[N / 2];
 #pragma unroll
   for (int i = 0; i < N / 2; ++i) acc[i] = 0.f;
-  float P[W8G1<N>::PS][W8G1<N>::NB][N / 2];
+  float P[W8G2Cfg<N>::PS][W8G2Cfg<N>::NB][N / 2];
   for (int lc = 0; lc < NCH; ++lc) {
     const int s = it % L::SS;
     if (lc > 0) mbar_wait(smem_u32(full + s), (it / L::SS) & 1);
-    stage_w8g2<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, P, c, t);
-    __syncwarp();
-    if (lane == 0) mbar_arrive(smem_u32(empty + s));
+    stage_w8g2<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, P, c, t, empty + s);
+    if constexpr (!(X2_EARLY_ARR && X2_G2_FIXED)) {
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(empty + s));
+    }
     ++it;
   }
   const EC* ec = (const EC*)(slots + h0.slot * ECB);  // bf16 Y per (token, slot): moe_x's staging, no 1/256 (H unscaled)
@@ -1567,8 +1616,14 @@ __device__ __forceinline__ void run_item_w8g2(const Args<2>& a, char* ring, uint
         }
     __syncwarp();
     const int n = t0 + (lane >> 1);
-    if (n < N && n < enr)
-      *(uint4*)(a.yout + (size_t)(eslot + n) * D + row0 + 8 * (lane & 1)) = *(const uint4*)(stg + (lane >> 1) * 16 + 8 * (lane & 1));
+    if (n < N && n < enr) {
+      const uint4 v_ = *(const uint4*)(stg + (lane >> 1) * 16 + 8 * (lane & 1));
+      void* dp_ = a.yout + (size_t)(eslot + n) * D + row0 + 8 * (lane & 1);
+      if constexpr (MX_YCS)
+        st_cs_v4(dp_, v_);
+      else
+        *(uint4*)dp_ = v_;
+    }
   }
 }
 
@@ -1590,12 +1645,24 @@ __global__ void __launch_bounds__(32 * Cfg<MODE>::NCW + Cfg<MODE>::PTH, 1) k_mx(
   }
   build_plan(pl, a.ecs, a.counts);  // ends with __syncthreads
   if (warp >= C::NCW) {
-    // setmaxnreg moves registers only inside the CTA's launch allocation (96 x 640 = 61,440): 512 x 112 + 128 x 32
-    if (C::PTH == 128) asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+    // setmaxnreg moves registers only inside the CTA's launch allocation:
+    //   MODE 2 / KS1 (640 th x 96 = 61,440): 512 x 112 + 128 x 32 = 61,440
+    //   MODE 1 G1_PTH128 (512 th x 128 = 65,536): 384 x 152..160 + 128 x 24 <= 64,512
+    if constexpr (C::PTH == 128) {
+      if constexpr (MODE == 1 && !MX_KS1)
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" ::: "memory");
+      else
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+    }
     if (warp == C::NCW && lane == 0) producer<MODE>(a, ring, full, empty, slots, pl);
     return;
   }
-  if (C::PTH == 128) asm volatile("setmaxnreg.inc.sync.aligned.u32 112;" ::: "memory");
+  if constexpr (C::PTH == 128) {
+    if constexpr (MODE == 1 && !MX_KS1)
+      asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(X2_G1_CREG) : "memory");
+    else
+      asm volatile("setmaxnreg.inc.sync.aligned.u32 112;" ::: "memory");
+  }
   const int cg = threadIdx.x / 128, t = threadIdx.x % 128, pr = cg / C::RWG, c = cg % C::RWG;
   float* xb = (float*)(ring + L::O_XB);
   long it = pr;

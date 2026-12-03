@@ -3561,7 +3561,11 @@ class Engine:
                            ("ENG_MOE_X2_L2P_W2", "MX_L2P_W2"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
                            ("ENG_MOE_X2_SPOL", "MX_SPOL"), ("ENG_MOE_X2_YCS", "MX_YCS"),
                            ("ENG_MOE_X2_NWG2", "MX_NWG2"), ("ENG_MOE_X2_DYN", "MX_DYN"),
-                           ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1")):
+                           ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1"),
+                           ("ENG_MOE_X2_G2_FIXED", "X2_G2_FIXED"), ("ENG_MOE_X2_G2_FSCALE", "X2_G2_FSCALE"),
+                           ("ENG_MOE_X2_G2_MAXN", "X2_G2_MAXN"), ("ENG_MOE_X2_G2_PS", "X2_G2_PS"),
+                           ("ENG_MOE_X2_G1_PTH128", "X2_G1_PTH128"), ("ENG_MOE_X2_G1_CREG", "X2_G1_CREG"),
+                           ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR")):
                 v = os.environ.get(ek, "").strip()
                 if v:
                     d[dk] = v
