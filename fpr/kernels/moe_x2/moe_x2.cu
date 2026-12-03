@@ -220,7 +220,8 @@ struct Cfg<2> {  // GEMM2: K = 576 = 9 k64 steps; rows: 64 per warpgroup
   static constexpr int NWG = MX_NWG2, RWG = NWG, NCW = 4 * NWG, BR = 64 * NWG, Q = D / BR, KB = 9;
   static constexpr int OFF_B = 0, B_BYTES = X2_W8G2 ? (X2_G2CH == 9 ? 9 * 32 * 64 : 3 * NMAX * 64)
                                                      : (9 * MX_NS2 > 3 * NMAX ? 9 * MX_NS2 : 3 * NMAX) * 128;
-  static constexpr int OFF_A = (B_BYTES + 1023) / 1024 * 1024, A_BYTES = (X2_W8G2 && X2_G2CH == 3) ? BR * 96 : BR * (IR / 2);
+  static constexpr int OFF_A = (B_BYTES + 1023) / 1024 * 1024,
+                       A_BYTES = ((X2_W8G2 && X2_G2CH == 3) || (!X2_W8G2 && MX_NS2 == 0)) ? BR * 96 : BR * (IR / 2);
   static constexpr int OFF_S = OFF_A + A_BYTES, S_BYTES = BR * 18;
   static constexpr int OFF_X = (OFF_S + S_BYTES + 15) / 16 * 16, X_BYTES = X2_W8G2 ? 20 * NMAX * 4 : 0;  // H block scales
   static constexpr int OFF_H = (OFF_X + X_BYTES + 15) / 16 * 16;
