@@ -546,6 +546,30 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl(const __nv_bfloat16* __restri
   __syncthreads();
   if (threadIdx.x == 0) tick[blockIdx.x] += 1u;
 }
+// R7: remote-only Lamport combine+push (paired with mhcf::k_frow_rsl, which polls peers + sums local combine16 + runs mHC boundary)
+__global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
+                                                        const __nv_bfloat16* __restrict__ sh, int R, int H, int rank, LPeersB p,
+                                                        unsigned* __restrict__ tick, const unsigned char* __restrict__ gr) {
+  pdl_wait();
+  __shared__ unsigned par_s;
+  if (threadIdx.x == 0) par_s = tick[blockIdx.x] & 1u;
+  __syncthreads();
+  const int par = (int)par_s, per = H / 8, n16 = R * per;
+  const int nth = gridDim.x * THR, tid = blockIdx.x * THR + threadIdx.x;
+  for (int d = 1; d < W; ++d) {   // push only the other ranks' real rows (own rank combined in mhcf::k_frow_rsl)
+    const int s = (rank + d) % W;
+    uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
+    for (int i = tid; i < n16; i += nth) {
+      const int t = s * R + i / per;
+      if (!real_row(gr, t)) continue;
+      uint4 o = combine16(Y, slotmap, sh, t, H, (i % per) * 8);
+      o.x = nzh2(o.x), o.y = nzh2(o.y), o.z = nzh2(o.z), o.w = nzh2(o.w);
+      dst[i] = o;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) tick[blockIdx.x] += 1u;
+}
 // ---- c1l building block: lamport ALL-reduce of NR fp32 rows [NR, 5120]. Every
 // rank pushes its partial rows to every peer's slots [2][W][NR][5120] (sentinel -0.0, a -0.0 partial travels as +0.0),
 // then every rank polls the 3 peers, sums the 4 sources in rank order (its own read locally) and writes y bf16: the
@@ -928,6 +952,21 @@ void rs_cpushl(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int64_t
   FPR_CABI_RECORD("comm_c1.rs_cpushl", ca);   // rule 9 (fpr_cabi_rec.h)
   chk(rs_cpushl_core(&ca), "comm_c1 rs_cpushl");
 }
+void rs_cpushl_push(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, int64_t R, int64_t rank,
+                    std::vector<torch::Tensor> lbufs, torch::Tensor tick, torch::Tensor gr, int64_t grid) {
+  const int H = (int)Y.size(1);
+  TORCH_CHECK(Y.scalar_type() == torch::kBFloat16 && Y.is_contiguous() && H % 8 == 0 && slotmap.numel() >= (int64_t)spc1::W * R * 6 &&
+                  gr.numel() == (int64_t)spc1::W * R * 64 && (sh.numel() == 0 || sh.size(1) == H) &&
+                  lbufs.size() == (size_t)spc1::W && lbufs[0].numel() >= (int64_t)2 * spc1::W * R * H && tick.numel() >= grid,
+              "rs_cpushl_push: shapes");
+  spc1::LPeersB lp;
+  for (int s = 0; s < spc1::W; ++s) lp.buf[s] = (__nv_bfloat16*)lbufs[s].data_ptr();
+  const FprCall c = pyc(Y, rank);
+  chk(launch_c(c.stream, spc1::k_rs_cpushl_push, (int)grid, spc1::THR, (const __nv_bfloat16*)Y.data_ptr(), slotmap.data_ptr<int>(),
+               sh.numel() ? (const __nv_bfloat16*)sh.data_ptr() : nullptr, (int)R, H, (int)rank, lp, (unsigned*)tick.data_ptr(),
+               (const unsigned char*)gr.data_ptr()),
+      "comm_c1 rs_cpushl_push");
+}
 
 // (not in the C table: the engine does not call it)
 void arl(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> lbufs, torch::Tensor tick, torch::Tensor y, int64_t grid) {
@@ -983,6 +1022,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("arl", &arl);
   m.def("tp_rsl", &tp_rsl);
   m.def("rs_cpushl", &rs_cpushl);
+  m.def("rs_cpushl_push", &rs_cpushl_push);
   m.def("tp_scatter", &tp_scatter);
   m.def("tp_rs", &tp_rs);
   m.def("tp_rs_sum", &tp_rs_sum);

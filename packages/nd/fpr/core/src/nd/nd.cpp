@@ -136,20 +136,23 @@ Status pre_full(const PreFull& p, const StepBatch& sb, const CompactTables& ct, 
   }
   // ---- H.idx.upload_d13(r, s, sb): valid / pslot / rs into pinned set d["up_i"], ONE copy into d["up_d"]
   {
-    if (n != 4 * S) {
-      if (err) *err = "nd: idx2f hook (D13): decode rows only (4 per sequence, sequence-contiguous)";
+    const int64_t rps = S > 0 ? n / S : 4;
+    if (S > 0 && ((rps != 4 && rps != 8) || n != rps * S)) {
+      if (err) *err = "nd: idx2f hook (D13): decode rows only (4 or 8 per sequence, sequence-contiguous)";
       return Status::BAD_ARG;
     }
+    const int64_t pps = rps / 4;
     if (!wait_ev(p.up_ev_wait, "up_h ev", err)) return Status::INTERNAL;
     bool* valid = reinterpret_cast<bool*>(p.up_h + p.up_off_valid);
     int64_t* pslot = reinterpret_cast<int64_t*>(p.up_h + p.up_off_pslot);
     int64_t* rs = reinterpret_cast<int64_t*>(p.up_h + p.up_off_rs);
     for (int64_t i = 0; i < R; ++i) valid[i] = i < n;              // v["valid"][:] = False; [:n] = True
     for (int64_t i = 0; i < p.up_B; ++i) pslot[i] = p.pslot_fill;  // v["pslot"][:] = dbt rows - 1
-    for (int64_t k = 0; k < S; ++k) pslot[k] = sb.seqs[k].state_slot;
-    for (int64_t i = 0; i < R; ++i) rs[i] = -1;                    // v["rs"][:] = -1; [:n] = repeat(sslot, 4) * 8
     for (int64_t k = 0; k < S; ++k)
-      for (int j = 0; j < 4; ++j) rs[4 * k + j] = (int64_t)sb.seqs[k].state_slot * 8;
+      for (int64_t j = 0; j < pps; ++j) pslot[pps * k + j] = sb.seqs[k].state_slot;
+    for (int64_t i = 0; i < R; ++i) rs[i] = -1;                    // v["rs"][:] = -1; [:n] = repeat(sslot, rps) * 8
+    for (int64_t k = 0; k < S; ++k)
+      for (int64_t j = 0; j < rps; ++j) rs[rps * k + j] = (int64_t)sb.seqs[k].state_slot * 8;
     if (!h2d(p.up_d, p.up_h, p.up_bytes, st, "up_d", err) || !rec(p.up_ev, st, "up_h ev", err)) return Status::INTERNAL;
   }
   // ---- ENG_D13_OWNER: self._keep(s, "_own_rbase", s["idx"]["rslot"]) (buffer exists: a stream-ordered copy)

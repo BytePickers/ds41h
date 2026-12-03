@@ -790,6 +790,209 @@ __global__ void __launch_bounds__(256) k_frow_rs(const void* __restrict__ slots,
   if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");  // SMEM stays valid until both stores read it
 }
 
+// R7: k_frow_rsl — Lamport RS combine + peer poll + rank-order sum fused directly into k_frow!
+// Overlaps TMA load of xm2 (4 * D * 2 B per row) with peer NVLink push (k_rs_cpushl_push) via PDL,
+// eliminates moe_out HBM write/read (~105 MB/step) and 37 kernel launches per step; 100% bit-exact.
+__device__ __forceinline__ bool rsl_has_sent(unsigned u) { return (u & 0xffffu) == 0x8000u || (u >> 16) == 0x8000u; }
+__device__ __forceinline__ uint4 rsl_ld_vol4(const uint4* p) {
+  uint4 u;
+  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(p));
+  return u;
+}
+__device__ __forceinline__ uint4 rsl_combine16(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
+                                               const __nv_bfloat16* __restrict__ sh, int t, int d0) {
+  int sl[6];
+#pragma unroll
+  for (int k = 0; k < 6; ++k) sl[k] = slotmap[6 * t + k];
+  float acc[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) acc[q] = 0.f;
+  uint4 v[6];
+#pragma unroll
+  for (int k = 0; k < 6; ++k) v[k] = sl[k] >= 0 ? *(const uint4*)(Y + (size_t)sl[k] * D + d0) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const __nv_bfloat162* h = (const __nv_bfloat162*)&v[k];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float2 f = __bfloat1622float2(h[q]);
+      acc[2 * q] += f.x, acc[2 * q + 1] += f.y;
+    }
+  }
+  const uint4 sv = sh ? *(const uint4*)(sh + (size_t)t * D + d0) : make_uint4(0, 0, 0, 0);
+  const __nv_bfloat162* hs = (const __nv_bfloat162*)&sv;
+  uint4 o;
+  __nv_bfloat162* ho = (__nv_bfloat162*)&o;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float2 f = __bfloat1622float2(hs[q]);
+    ho[q] = __floats2bfloat162_rn(acc[2 * q] + f.x, acc[2 * q + 1] + f.y);
+  }
+  return o;
+}
+
+__global__ void __launch_bounds__(256) k_frow_rsl(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
+                                                  const __nv_bfloat16* __restrict__ sh, __nv_bfloat16* __restrict__ lbuf,
+                                                  const unsigned* __restrict__ tick, const unsigned char* __restrict__ gr,
+                                                  int rank, const __nv_bfloat16* __restrict__ rs,
+                                                  const float* __restrict__ post, const float* __restrict__ comb,
+                                                  const float* __restrict__ lag, const float* __restrict__ normw, int R,
+                                                  float norm_eps, __nv_bfloat16* __restrict__ xn, __nv_bfloat16* __restrict__ out,
+                                                  int* __restrict__ ptok_o) {
+  constexpr int THRB = 256, PER = D / THRB, PER8 = D / 8;
+  extern __shared__ __align__(128) unsigned char sm[];
+  __nv_bfloat16* srs = (__nv_bfloat16*)sm;  // [4][D]: rs, then xn in place
+  __nv_bfloat16* sy = srs + HC * D;         // [D]: combined+summed y, then out in place
+  uint64_t* mb = (uint64_t*)(sm + 5 * D * 2);
+  __shared__ float wsum[THRB / 32], wmx[THRB / 32];
+  __shared__ unsigned par_s;
+  const int r = blockIdx.x, t = threadIdx.x;
+  if (t == 0) {
+    mb_init(mb, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  // Issue TMA load of xm2 BEFORE pdl2::enter() so the 4*D*2 B load overlaps k_rs_cpushl_push!
+  if (t == 0) {
+    mb_expect(mb, HC * D * 2);
+    bulk_g2s(srs, rs + (size_t)r * HC * D, HC * D * 2, mb);
+  }
+  float pst[HC], cmb[16], lg[HC];
+  {
+    const float4 p4 = *(const float4*)(post + (size_t)r * HC), l4 = *(const float4*)(lag + (size_t)r * HC);
+    pst[0] = p4.x, pst[1] = p4.y, pst[2] = p4.z, pst[3] = p4.w;
+    lg[0] = l4.x, lg[1] = l4.y, lg[2] = l4.z, lg[3] = l4.w;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float4 c4 = *(const float4*)(comb + (size_t)r * 16 + 4 * q);
+      cmb[4 * q] = c4.x, cmb[4 * q + 1] = c4.y, cmb[4 * q + 2] = c4.z, cmb[4 * q + 3] = c4.w;
+    }
+  }
+  // Wait for k_rs_cpushl_push to finish (guarantees tick[0] was incremented and all local remote pushes are issued)
+  pdl2::enter();
+  if (t == 0) {
+    unsigned tk;
+    asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(tk) : "l"(tick));
+    par_s = (tk - 1u) & 1u;
+  }
+  __syncthreads();
+  const int par = (int)par_s;
+  const int gt = rank * R + r;
+  const bool is_real = (*(const int*)(gr + (size_t)gt * 64) >= 0);
+  uint4* sy4 = (uint4*)sy;
+  if (is_real) {
+    const size_t n16 = (size_t)R * PER8;
+    uint4* mine = (uint4*)(lbuf + (size_t)par * 4 * R * D);
+    for (int idx = t; idx < PER8; idx += THRB) {
+      uint4 v[4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        if (s == rank) {
+          v[s] = rsl_combine16(Y, slotmap, sh, gt, idx * 8);
+          continue;
+        }
+        uint4* slot = mine + (size_t)s * n16 + (size_t)r * PER8 + idx;
+        uint4 u;
+        do {
+          u = rsl_ld_vol4(slot);
+        } while (rsl_has_sent(u.x) || rsl_has_sent(u.y) || rsl_has_sent(u.z) || rsl_has_sent(u.w));
+        v[s] = u;
+        *slot = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
+      }
+      uint4 out4;
+      __nv_bfloat162* o2 = (__nv_bfloat162*)&out4;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        float2 a = __bfloat1622float2(((const __nv_bfloat162*)&v[0])[q]);
+#pragma unroll
+        for (int s = 1; s < 4; ++s) {
+          const float2 b = __bfloat1622float2(((const __nv_bfloat162*)&v[s])[q]);
+          a.x += b.x;
+          a.y += b.y;
+        }
+        o2[q] = __floats2bfloat162_rn(a.x, a.y);
+      }
+      sy4[idx] = out4;
+    }
+  } else {
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int idx = t; idx < PER8; idx += THRB) sy4[idx] = z4;
+  }
+  mb_wait(mb, 0);
+  __syncthreads();  // both srs (xm2) and sy (summed moe_out) are ready in SMEM
+  float v[PER], ss = 0.f;
+#pragma unroll
+  for (int e = 0; e < PER; ++e) {
+    const int k = e * THRB + t;
+    const float yv = __bfloat162float(sy[k]);
+    float rv[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) rv[c] = __bfloat162float(srs[c * D + k]);
+    float x[HC];
+#pragma unroll
+    for (int j = 0; j < HC; ++j) {
+      float a = pst[j] * yv;
+#pragma unroll
+      for (int c = 0; c < HC; ++c) a = fmaf(cmb[c * HC + j], rv[c], a);
+      const __nv_bfloat16 hb = __float2bfloat16_rn(a);
+      x[j] = __bfloat162float(hb);
+      srs[j * D + k] = hb;
+    }
+    float ai = 0.f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) ai = fmaf(lg[c], x[c], ai);
+    v[e] = bfr(ai);
+    ss = fmaf(v[e], v[e], ss);
+  }
+  __syncthreads();  // xn row complete in SMEM
+  if (t == 0) {
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    bulk_s2g(xn + (size_t)r * HC * D, srs, HC * D * 2);
+    asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+  }
+#pragma unroll
+  for (int off = 16; off; off >>= 1) ss += __shfl_xor_sync(~0u, ss, off);
+  if ((t & 31) == 0) wsum[t >> 5] = ss;
+  __syncthreads();
+  float s2 = 0.f;
+#pragma unroll
+  for (int i = 0; i < THRB / 32; ++i) s2 += wsum[i];
+  const float rr = rsqrtf(s2 / (float)D + norm_eps);
+  float mx = 0.f;
+#pragma unroll
+  for (int e = 0; e < PER; ++e) {
+    const int k = e * THRB + t;
+    const __nv_bfloat16 ob = __float2bfloat16_rn((v[e] * rr) * normw[k]);
+    sy[k] = ob;
+    mx = fmaxf(mx, fabsf(__bfloat162float(ob)));
+  }
+  __syncthreads();
+  if (t == 0) {
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    bulk_s2g(out + (size_t)r * D, sy, D * 2);
+    asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+  }
+  if (ptok_o) {
+#pragma unroll
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, off));
+    if ((t & 31) == 0) wmx[t >> 5] = mx;
+    __syncthreads();
+    if (t == 0) {
+      float m = wmx[0];
+#pragma unroll
+      for (int i = 1; i < THRB / 32; ++i) m = fmaxf(m, wmx[i]);
+      int p = 0;
+      if (m > 0.f) {
+        int ex;
+        frexpf(m, &ex);
+        p = 14 - ex;
+      }
+      ptok_o[r] = p;
+    }
+  }
+  if (t == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+}
+
 // fb_mix, one warp per row (8 rows per CTA): k_fb<2>'s per-row code (the 10-group sum by lanes t < 25 in order, split,
 // Sinkhorn on the warp) with tot[] passed by shuffles instead of SMEM; k_fb<2> ran 1 row per 256-thread CTA (1 busy warp)
 __global__ void __launch_bounds__(256) k_fbm8(const float* __restrict__ gpart, const float* __restrict__ scale,
@@ -932,7 +1135,7 @@ static CUtensorMap tmap(const void* p, int rows, int box_rows) {
 }
 // cudaFuncSetAttribute is per device: one bit per (kernel, device). A process-wide flag would leave GPUs 1-3
 // without the 109 KB dynamic-SMEM opt-in -> "invalid argument" at the first launch there.
-static unsigned long long g_attr_done[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+static unsigned long long g_attr_done[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 template <typename K>
 static void smem_attr(K kern, int bytes, int which) {
   int dev = 0;
@@ -1803,6 +2006,35 @@ void frow_rs(torch::Tensor slots, torch::Tensor flag, torch::Tensor epoch, int64
   TORCH_CHECK(frow_rs_core(&ca) == FPR_OK, "mhcf frow_rs: CUDA launch error");
 }
 
+void frow_rsl(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, torch::Tensor lbuf, torch::Tensor tick,
+              torch::Tensor gr, int64_t rank, torch::Tensor rs, torch::Tensor post, torch::Tensor comb, torch::Tensor lag,
+              torch::Tensor normw, double norm_eps, torch::Tensor xn, torch::Tensor out, torch::Tensor ptok_o) {
+  using namespace mhcf;
+  const c10::cuda::CUDAGuard dg(rs.device());
+  const int R = (int)rs.size(0);
+  TORCH_CHECK(Y.scalar_type() == torch::kBFloat16 && Y.is_contiguous() && Y.size(1) == D &&
+                  slotmap.numel() >= (int64_t)4 * R * 6 && gr.numel() == (int64_t)4 * R * 64 &&
+                  (sh.numel() == 0 || (sh.scalar_type() == torch::kBFloat16 && sh.size(1) == D)) &&
+                  lbuf.scalar_type() == torch::kBFloat16 && lbuf.numel() >= (int64_t)2 * 4 * R * D && tick.numel() >= 1,
+              "mhcf frow_rsl: rsl inputs");
+  check_rows(rs, R, HC * D, "rs");
+  check_rows(xn, R, HC * D, "xn");
+  check_rows(out, R, D, "out");
+  check_rows(post, R, HC, "post");
+  check_rows(comb, R, 16, "comb");
+  check_rows(lag, R, HC, "lag");
+  TORCH_CHECK(normw.scalar_type() == torch::kFloat32 && normw.is_contiguous() && normw.numel() == D, "mhcf frow_rsl: normw");
+  smem_attr(k_frow_rsl, FR_SMEM, 9);
+  pdl2::launch(k_frow_rsl, dim3(R), dim3(256), FR_SMEM, at::cuda::getCurrentCUDAStream(),
+               (const __nv_bfloat16*)Y.data_ptr(), slotmap.data_ptr<int>(),
+               sh.numel() ? (const __nv_bfloat16*)sh.data_ptr() : nullptr, (__nv_bfloat16*)lbuf.data_ptr(),
+               (const unsigned*)tick.data_ptr(), (const unsigned char*)gr.data_ptr(), (int)rank,
+               (const __nv_bfloat16*)rs.data_ptr(), post.data_ptr<float>(), comb.data_ptr<float>(), lag.data_ptr<float>(),
+               normw.data_ptr<float>(), R, (float)norm_eps, (__nv_bfloat16*)xn.data_ptr(), (__nv_bfloat16*)out.data_ptr(),
+               ptok_o.numel() ? ptok_o.data_ptr<int>() : nullptr);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 static const __nv_bfloat16* in_of(torch::Tensor scratch, int R) {
   return (const __nv_bfloat16*)(scratch.data_ptr<float>() + mhcf::in_off(R));
 }
@@ -1920,7 +2152,7 @@ static int init_core(const FprMhcfInitArgs* p) {   // every dynamic-smem opt-in 
   using namespace mhcf;
   return (smem_attr_c(k_fa2, S2_TOTAL, 2) && smem_attr_c(k_frow, FR_SMEM, 3) && smem_attr_c(k_fmix, FX_TOTAL, 5) &&
           smem_attr_c(k_fbo_row, FBO_SMEM, 4) && smem_attr_c(k_frow_rs<true>, FR_SMEM, 7) &&
-          smem_attr_c(k_frow_rs<false>, FR_SMEM, 8)) ? FPR_OK : FPR_E_CUDA;
+          smem_attr_c(k_frow_rs<false>, FR_SMEM, 8) && smem_attr_c(k_frow_rsl, FR_SMEM, 9)) ? FPR_OK : FPR_E_CUDA;
 }
 extern "C" {
 static int c_init(const void* a) { return init_core((const FprMhcfInitArgs*)a); }
@@ -1950,6 +2182,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fa2", &fa2);
   m.def("frow", &frow);
   m.def("frow_rs", &frow_rs);
+  m.def("frow_rsl", &frow_rsl);
   m.def("fmix", &fmix);
   m.def("fmix2", &fmix2);
   m.def("smem2_bytes", &smem2_bytes);

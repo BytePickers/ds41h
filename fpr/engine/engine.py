@@ -204,6 +204,10 @@ MOE_X2_G2 = os.environ.get("ENG_MOE_X2_G2", "0") == "1"     # R6: moe_x2 W4A16 G
 A8_SH_MINR = int(os.environ.get("ENG_A8_SH_MINR", "0"))      # R6g: min decode R for FP8 shared expert (BF16 beats FP8 for R <= 320)
 MOE_X2_W8G2 = os.environ.get("ENG_MOE_X2_W8G2", "0") == "1"   # R5: full W4A8 decode MoE (e4m3 H + W4A8 GEMM2 + MX_PDL=1)
 MOE_X2_G2CH = os.environ.get("ENG_MOE_X2_G2CH", "").strip()
+MOE_X2_QOVERLAP = os.environ.get("ENG_MOE_X2_QOVERLAP", "0") == "1"   # R7: overlap k_quant_tok on side stream with route2r
+MOE_X2_NS2 = os.environ.get("ENG_MOE_X2_NS2", "").strip()             # R7: optional MX_NS2 override (e.g. 0 -> 4-stage CH=3 ring)
+MOE_X2_MMA2 = os.environ.get("ENG_MOE_X2_MMA2", "").strip()           # R7: optional MX_MMA2 override (0=WGMMA, 1=mma.sync)
+MOE_X2_U2 = os.environ.get("ENG_MOE_X2_U2", "").strip()               # R7: optional MX_U2 override (e.g. 3 with MX_NS2=0)
 PF_ACT8_DENSE_ALL = os.environ.get("ENG_PF_ACT8_DENSE_ALL", "0") == "1"   # R5: fold A8 (qkv, q_b, wo_b) for all 40 layers
 MEM_TRACE = os.environ.get("ENG_MEM_TRACE", "0") == "1"   # one log line per mixed step with
     # its composition (prefill rows / sequences / longest prefill context, decode rows, prefill-attention workspace bytes)
@@ -284,6 +288,7 @@ C128_AGF = os.environ.get("ENG_C128_AGF", "0") == "1"   # decode buckets of
 C128_RSL_MINR = int(os.environ.get("ENG_C128_RSL_MINR", "33"))
 C128_RSL_MAXR = int(os.environ.get("ENG_C128_RSL_MAXR", "256"))
 C128_RSL_GRID = int(os.environ.get("ENG_C128_RSL_GRID", "264"))
+C128_RSF_MHC = os.environ.get("ENG_C128_RSF_MHC", "0") == "1"   # R7: fold Lamport RS sum into mhcf::k_frow_rsl (37/40 layers, bit-exact)
 MIX_ONE_BUCKET = os.environ.get("ENG_MIX_ONE_BUCKET", "0") == "1"   # production evicts a
     # mixed bucket every ~1.6 s per slot, LRU thrash over ~32 A sizes, and IMAs track evictions): ONE A bucket at the largest
     # row count (rnd(max_mixed_rows)) is carved once and never evicted; a step of R rows runs on a cached VIEW state over it
@@ -2618,7 +2623,7 @@ class Engine:
         for ev in s.pop("pf_evs", []):
             torch.cuda.current_stream().wait_event(ev)
 
-    def _split_bd(self, r, s, k1a_rows, xn, lag, sc, bs, nw, out, ptok, pre, post, comb, fused=None, fold=None):
+    def _split_bd(self, r, s, k1a_rows, xn, lag, sc, bs, nw, out, ptok, pre, post, comb, fused=None, fold=None, fold_rsl=None):
         """sp_layer split boundary (--mhc-split 1): K1a, K1b-out, K1b-mix (side), in 128-row chunks.
         fused = (x, res, post_in, comb_in, fn_f) with ENG_MHCF: the same boundary as kernels/mhc_fuse fa + fb_out + fb_mix
         (bit-identical; fa computes the collapse itself, so it takes lag too)."""
@@ -2634,7 +2639,11 @@ class Engine:
             # the same bits as k1a + k1b_out + k1b_mix
             F = self.mhcf
             xi, ri, pi, ci, fnf = fused[:5]
-            if fold is not None:       # ENG_C1_FOLD: x = the 4-slot RS sum, summed inside the boundary kernel
+            if fold_rsl is not None:   # R7 ENG_C128_RSF_MHC: Lamport RS poll + local combine + sum inside mhcf::k_frow_rsl
+                F.frow_rsl(fold_rsl[0], fold_rsl[1], fold_rsl[2], fold_rsl[3], fold_rsl[4], fold_rsl[5], fold_rsl[6],
+                           ri[:R], pi[:R], ci[:R], lag[:R], nw, cfg.norm_eps, xn[:R], out[:R],
+                           ptok[:R] if ptok.numel() else ptok)
+            elif fold is not None:       # ENG_C1_FOLD: x = the 4-slot RS sum, summed inside the boundary kernel
                 F.frow_rs(fold[0], fold[1], fold[2], fold[3], ri[:R], pi[:R], ci[:R], lag[:R], nw, cfg.norm_eps, xn[:R], out[:R],
                           ptok[:R] if ptok.numel() else ptok)
             else:
@@ -2821,8 +2830,9 @@ class Engine:
         def k1(c0, c1, part):
             self.hext.k1a(x[c0:c1], res[c0:c1], post[c0:c1], comb[c0:c1], lw["fa"], s["X"][c0:c1], part)
         fold = s.pop("fold_x", None) if x is s.get("moe_out") else None
+        fold_rsl = s.pop("fold_rsl", None) if x is s.get("moe_out") else None
         self._split_bd(r, s, k1, s["X"], lag, lw["sa"], lw["ba"], lw["na"], s["a"], s["empty_i"], s["a_pre"], s["a_post"],
-                       s["a_comb"], fused=(x, res, post, comb, lw.get("fa_f"), lw["fa"]), fold=fold)
+                       s["a_comb"], fused=(x, res, post, comb, lw.get("fa_f"), lw["fa"]), fold=fold, fold_rsl=fold_rsl)
         if L in AUX_LAYERS:  # DSpark aux = stock previous_post.mean(dim=1) on the bf16 block input (hsd.aux_of: fp32 sum,
             s["aux"][:, AUX_LAYERS.index(L)].copy_(s["X"].mean(1))   # one bf16 rounding)
 
@@ -3268,8 +3278,17 @@ class Engine:
                         p8s = None
                 elif not (s["moe"] != "raw" or s["R"] > getattr(EA, "DENSE8_MAXR", 32)):
                     p8s = None   # (ENG_C128_DENSE8_ADD sh: decode buckets above DENSE8_MAXR rows and mixed steps only)
+        use_v4 = Tall <= 1365 and self.cfg.moe_v4 and (s["moe"] == "raw" or V4_MIXED or self.cfg.moe_v4_mixed)
+        x2 = MOE_X2 and use_v4 and Tall <= 1365 and s["moe"] == "raw" and MOE_X2_MINR <= s["R"] <= MOE_X2_MAXR   # ENG_MOE_X2
+        xm = self.moe_x2() if x2 else None
+        q_ov = bool(x2 and MOE_X2_QOVERLAP and MOE_X2_ASC != "32" and hasattr(xm, "quant_tok"))
+        ev_qt = None
         with torch.cuda.stream(self.side[r]):        # shared expert slice on the side stream (stock rounding points)
             self.side[r].wait_event(ev0)
+            if q_ov:   # R7: overlap k_quant_tok(fall -> qtok, stok) on side stream with route2r on main stream
+                xm.quant_tok(fall, s["img"])
+                ev_qt = torch.cuda.Event()
+                ev_qt.record(self.side[r])
             if p8s is not None:   # 8-bit arm (act_quant 1x128 + fp8_gemm_nt); swiglu's rounding points unchanged
                 EA._a8()._gemm(fall, p8s["sh13"], s["gu"])
                 e.swiglu(s["gu"], s["hsh"])
@@ -3281,8 +3300,8 @@ class Engine:
             ev1 = torch.cuda.Event()
             ev1.record(self.side[r])
         gx = e
-        if Tall <= 1365 and self.cfg.moe_v4 and (s["moe"] == "raw" or V4_MIXED or self.cfg.moe_v4_mixed):   # moe_v4 drop-in (decode buckets): its route2r
-                                               # (pair lists) feeds its GEMMs; prepr5 / combine
+        if use_v4:   # moe_v4 drop-in (decode buckets): its route2r
+                     # (pair lists) feeds its GEMMs; prepr5 / combine
             gx, v4r2 = self.moe_v4()           # and every buffer layout are byte-identical to moe_raw + route2
             v4r2.route2r(s["gr"], Tall, s["ecs"], s["t1"], s["t2"], s["counts"], s["slotmap"], s["rts"], s["sms"])
         elif Tall <= 1365:  # route2r: single-kernel path, routing rows read in place (route2.cu k_one limit)
@@ -3295,12 +3314,10 @@ class Engine:
         if ROUTE_STATS and "rstat" in s and s["moe"] == "raw":   # EC count (= distinct experts while none has > 64 pairs)
             s["rstat"][L, :1].add_(s["counts"][:1])
             s["rstat"][L, 1:].add_(1)
-        x2 = MOE_X2 and gx is not e and Tall <= 1365 and s["moe"] == "raw" and MOE_X2_MINR <= s["R"] <= MOE_X2_MAXR   # ENG_MOE_X2
         if r == 0 and L == 0 and s["moe"] == "raw" and s["R"] in (64, 96, 128, 256, 320) and not s.get("_r6_logged"):
             s["_r6_logged"] = True
-            self.log(f"R6_PATH R={s['R']} Tall={Tall}: x2={x2} g2={MOE_X2_G2} w8g2={MOE_X2_W8G2} agf={'agf_fl' in s} rsl={'rs_lb128' in s} qkv8={EA._a8_dec(lw['AW'], s, 'qkv')} qb8={EA._a8_dec(lw['AW'], s, 'q_b')} woa8={EA._a8_dec(lw['AW'], s, 'wo_a')} wob8={EA._a8_dec(lw['AW'], s, 'wo_b')}")
+            self.log(f"R6_PATH R={s['R']} Tall={Tall}: x2={x2} g2={MOE_X2_G2} w8g2={MOE_X2_W8G2} agf={'agf_fl' in s} rsl={'rs_lb128' in s} rsf_mhc={C128_RSF_MHC} qov={q_ov} qkv8={EA._a8_dec(lw['AW'], s, 'qkv')} qb8={EA._a8_dec(lw['AW'], s, 'q_b')} woa8={EA._a8_dec(lw['AW'], s, 'wo_a')} wob8={EA._a8_dec(lw['AW'], s, 'wo_b')}")
         if x2:
-            xm = self.moe_x2()
             if "x2ctr" not in s:   # queue counters (left zeroed by the kernel); per-32 token scales (slots x 160 floats) in
                 s["x2ctr"] = torch.zeros(4, dtype=torch.int32, device=s["dev"])   # the img buffer's unused second half
                 nsl = s["img"].numel() // 10240
@@ -3309,7 +3326,11 @@ class Engine:
                 if MOE_X2_W8G2:    # e4m3 H (nsl * 576 B) + per-32 H scales (nsl * 20 f32 = 80 B) inside himg (nsl * 1152 B)
                     hnsl = s["himg"].numel() // 1152
                     s["x2hsc"] = s["himg"][hnsl * 576: hnsl * 576 + hnsl * 80].view(torch.float32)
-            xm.gather_w8(fall, s["ecs"], s["counts"], s["img"], s["x2asc"], 0)   # e4m3 image in the img buffer's first half
+            if q_ov:
+                cur.wait_event(ev_qt)
+                xm.gather_q8(s["ecs"], s["counts"], s["img"], Tall, 0)
+            else:
+                xm.gather_w8(fall, s["ecs"], s["counts"], s["img"], s["x2asc"], 0)   # e4m3 image in the img buffer's first half
         elif G6 and Tall <= 1365 and s["moe"] == "raw":       # ENG_G6: decode buckets (the range checked bit-identical)
             self.g6().gather6(fall, s["ecs"], s["counts"], s["img"], s["gr"], s["sms"])
         else:
@@ -3478,6 +3499,12 @@ class Engine:
                 d["X2_W8G2"] = "1"
             if MOE_X2_G2CH:
                 d["X2_G2CH"] = MOE_X2_G2CH
+            if MOE_X2_NS2:
+                d["MX_NS2"] = MOE_X2_NS2
+            if MOE_X2_MMA2:
+                d["MX_MMA2"] = MOE_X2_MMA2
+            if MOE_X2_U2:
+                d["MX_U2"] = MOE_X2_U2
             self._x2 = X2.load(d, build_root=os.environ.get("MOE_X2_BUILD", os.path.join(PHYS, "engine/build/moe_x2")))
         return self._x2
 
@@ -3604,6 +3631,14 @@ class Engine:
         if C1_COMM and s["moe"] == "raw":
             x = self.c1x()
             if "rs_lb128" in s:   # ENG_C128_RSL: combine + push + poll + sum, one kernel per rank
+                nxt = L + 1
+                if (C128_RSF_MHC and MHCF and self.mhcf is not None and hasattr(self.mhcf, "frow_rsl")
+                        and hasattr(x, "rs_cpushl_push") and nxt in self.layers and nxt not in ENGRAM_LAYERS
+                        and s["R"] <= 320 and self.lw[r][nxt].get("fa_f") is not None):
+                    x.rs_cpushl_push(s["Y"], s["slotmap"], s["sh"], s["R"], r, [y["rs_lb128"] for y in st],
+                                     s["rs_ltk128"], s["gr"], C128_RSL_GRID)
+                    s["fold_rsl"] = (s["Y"], s["slotmap"], s["sh"], s["rs_lb128"], s["rs_ltk128"], s["gr"], r)
+                    return
                 x.rs_cpushl(s["Y"], s["slotmap"], s["sh"], s["R"], r, [y["rs_lb128"] for y in st], s["rs_ltk128"],
                             s["moe_out"], s["gr"], C128_RSL_GRID)
                 return
@@ -4882,7 +4917,9 @@ class Hooks:
             import hsd as HSDm
             t0 = time.time()
             # private drafter rings for now; attach() re-points the drafter KV to the window pool's layers 40..42
-            assert all(b % 4 == 0 for b in cfg.buckets if b != C1_K1L), "decode buckets = 4 x HSD's sequence buckets (k = 3)"
+            spec_k = int(os.environ.get("FPR_SPEC_K", "3") or 3)
+            rps = spec_k + 1
+            assert all(b % rps == 0 for b in cfg.buckets if b != C1_K1L), f"decode buckets = {rps} x HSD's sequence buckets (k = {spec_k})"
             # HSD's per-sequence state is indexed by serve's state slot (KVManager's state pool, lowest-first). With CP
             # prefill the helper ranks' shadows hold slots too, so a seated sequence's slot can pass max_seqs (80):
             # "state_slot >= HSD max_seqs". Slots = the state pool's (as Engram's ring);
@@ -4899,9 +4936,9 @@ class Hooks:
                 # ENG_HSDT_MOD (C1 tail, default "hsdt"): the HSDT module, e.g. hsdt_c1d (+ c1d's per-owner graph-H variant)
                 HSDT_ = importlib.import_module(os.environ.get("ENG_HSDT_MOD", "hsdt"))
                 HSDcls = HSDT_.HSDT
-            self.hsd = HSDcls(eng.devs, eng.reader, eng.mcfg, window_pools=None, max_seqs=self.hsd_slots, k=3,
+            self.hsd = HSDcls(eng.devs, eng.reader, eng.mcfg, window_pools=None, max_seqs=self.hsd_slots, k=spec_k,
                                 draft_head=cfg.draft_head, mode="peer",
-                                seq_buckets=tuple(b // 4 for b in cfg.buckets if b != C1_K1L),   # (default buckets: HSD's own default; FPR_C1_KMAX: the C1 bucket runs on the lane)
+                                seq_buckets=tuple(b // rps for b in cfg.buckets if b != C1_K1L),   # (default buckets: HSD's own default; FPR_C1_KMAX: the C1 bucket runs on the lane)
                                 # tail rows of a mixed step reach the whole bucket (score rows run 21..39 on every
                                 # row; 2,048 / 3,579 seen, > 1,536): size HSD's context rows for it
                                 max_tail_rows=max(max(cfg.buckets), 1536,

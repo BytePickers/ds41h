@@ -711,8 +711,10 @@ class Idx2f:
         R, B = s["R"], d["B"]
         n = sb.n_rows
         S = len(sb.seqs)
-        assert n == 4 * S and all(se.kind == "decode" and se.n_rows == 4 and se.row0 == 4 * b for b, se in enumerate(sb.seqs)), \
-            "idx2f hook: decode rows only (4 per sequence, sequence-contiguous)"
+        rps = n // S if S else 4
+        assert rps in (4, 8) and n == rps * S and all(se.kind == "decode" and se.n_rows == rps and se.row0 == rps * b for b, se in enumerate(sb.seqs)), \
+            f"idx2f hook: decode rows only (4 or 8 per sequence, sequence-contiguous; got n={n}, S={S})"
+        pps = rps // 4
         d["dev_bt"] = tab is not None and self.apply_deltas(r, tab)
         cap = d.get("dev_bt_captured")
         if cap is not None and cap != d["dev_bt"]:
@@ -737,11 +739,11 @@ class Idx2f:
         cs1[:n] = np.where(okp, pg * 64 + off, -1)
         cs2[:n] = np.where(okp, pg * 32 + off // 2, -1)
         rs = np.full(R, -1, i64)
-        rs[:n] = np.repeat(sslot, 4) * 8 + pos % 8
+        rs[:n] = np.repeat(sslot, rps) * 8 + pos % 8
         valid = np.zeros(R, bool)
         valid[:n] = True
         pslot = np.full(B, self.views[r]["dbt"].shape[0] - 1, i64)
-        pslot[:S] = sslot
+        pslot[:S * pps] = np.repeat(sslot, pps)
         if d.get("mir") is not None:   # lever (a): reclamation recency
             d["mir"].touch(sslot)
         ups = [(sl1, d["seq_lens"][1]), (sl2, d["seq_lens"][2]), (cs1, d["cslot"][1]), (cs2, d["cslot"][2]), (rs, d["rslot"]),
@@ -768,8 +770,10 @@ class Idx2f:
         R, B = s["R"], d["B"]
         n = sb.n_rows
         S = len(sb.seqs)
-        assert n == 4 * S and all(se.kind == "decode" and se.n_rows == 4 and se.row0 == 4 * b for b, se in enumerate(sb.seqs)), \
-            "idx2f hook: decode rows only (4 per sequence, sequence-contiguous)"
+        rps = n // S if S else 4
+        assert rps in (4, 8) and n == rps * S and all(se.kind == "decode" and se.n_rows == rps and se.row0 == rps * b for b, se in enumerate(sb.seqs)), \
+            f"idx2f hook: decode rows only (4 or 8 per sequence, sequence-contiguous; got n={n}, S={S})"
+        pps = rps // 4
         if d["up_h"] is None:
             nbytes = d["up_d"].numel()
             d["up_h"] = [[torch.zeros(nbytes, dtype=torch.uint8, pin_memory=True), None] for _ in range(2)]
@@ -827,13 +831,13 @@ class Idx2f:
         cs1[:n] = np.where(okp, pg * 64 + off, -1)
         cs2[:n] = np.where(okp, pg * 32 + off // 2, -1)
         rs[:] = -1
-        rs[:n] = np.repeat(sslot, 4) * 8 + pos % 8
+        rs[:n] = np.repeat(sslot, rps) * 8 + pos % 8
         if d.get("mir") is not None:   # lever (a): reclamation recency
             d["mir"].touch(sslot)
         v["valid"][:] = False
         v["valid"][:n] = True
         v["pslot"][:] = self.views[r]["dbt"].shape[0] - 1
-        v["pslot"][:S] = sslot
+        v["pslot"][:S * pps] = np.repeat(sslot, pps)
         d["up_d"].copy_(hb, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record(torch.cuda.current_stream(s["dev"]))
@@ -868,7 +872,9 @@ class Idx2f:
         R, B = s["R"], d["B"]
         n = sb.n_rows
         S = len(sb.seqs)
-        assert n == 4 * S, "idx2f hook (D13): decode rows only (4 per sequence, sequence-contiguous)"
+        rps = n // S if S else 4
+        assert rps in (4, 8) and n == rps * S, f"idx2f hook (D13): decode rows only (4 or 8 per sequence; got n={n}, S={S})"
+        pps = rps // 4
         assert "up_d" in d, "D13 needs upload_v2 buckets (EngineConfig.upload_v2)"
         if d["up_h"] is None:
             nbytes = d["up_d"].numel()
@@ -890,9 +896,9 @@ class Idx2f:
         v["valid"][:] = False
         v["valid"][:n] = True
         v["pslot"][:] = self.views[r]["dbt"].shape[0] - 1
-        v["pslot"][:S] = sslot
+        v["pslot"][:S * pps] = np.repeat(sslot, pps)
         v["rs"][:] = -1
-        v["rs"][:n] = np.repeat(sslot, 4) * 8         # + pos % 8 on the device
+        v["rs"][:n] = np.repeat(sslot, rps) * 8         # + pos % 8 on the device
         d["up_d"].copy_(hb, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record(torch.cuda.current_stream(s["dev"]))

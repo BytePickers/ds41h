@@ -110,7 +110,7 @@ fi
 # sampling features the phys engine cannot do -> a 400 before streaming (adapter/sampling_guard.py
 # caps from the engine over the utility channel). Python frontend only: frontend_cxx does the same check itself.
 if [ "${SAMPLING_GUARD:-1}" = 1 ]; then STORE_ARGS+=(--middleware adapter.sampling_guard.SamplingGuard); fi
-SPEC='{"method":"dspark","num_speculative_tokens":3,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+SPEC='{"method":"dspark","num_speculative_tokens":'"${FPR_SPEC_K:-3}"',"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
 ARGS=(
   "$MODEL" --served-model-name deepseek-v41-flash-h200 --host 127.0.0.1 --port "$PORT"
   --tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41 --enable-auto-tool-choice

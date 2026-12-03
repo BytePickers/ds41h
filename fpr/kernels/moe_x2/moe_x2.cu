@@ -500,6 +500,7 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
     }
     if (end) {
       flush();
+      if (MX_PDL && MODE == 2) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
       for (int pp = 0; pp < C::KSP; ++pp, ++it) {  // one end marker per consumer pair (stage parity)
         const int s = it % L::SS;
         if (it >= L::SS) mbar_wait(smem_u32(empty + s), ((it / L::SS) + 1) & 1);
@@ -1674,6 +1675,35 @@ void gather_w8(torch::Tensor x, torch::Tensor ecs, torch::Tensor counts, torch::
       X2_ASC ? asc.data_ptr<float>() : nullptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+// R7: split 2-stage gather_w8 so quant_tok can overlap route2r on a side stream (100% bit-exact)
+void quant_tok(torch::Tensor x, torch::Tensor img8) {
+  TORCH_CHECK(!X2_ASC && x.scalar_type() == torch::kBFloat16 && x.size(1) == D && x.stride(0) == D, "quant_tok: x [T, 5120] bf16");
+  const c10::cuda::CUDAGuard dg(x.device());
+  const int64_t T = x.size(0);
+  if (T <= 0) return;
+  const int64_t img_bytes = img8.numel() * img8.element_size();
+  const int64_t qoff = ((img_bytes / 2) + 127) & ~127LL;
+  const int64_t soff = qoff + (((T * D) + 127) & ~127LL);
+  TORCH_CHECK(soff + T * (int64_t)sizeof(float) <= img_bytes, "quant_tok: img8 too small");
+  char* qtok = (char*)img8.data_ptr() + qoff;
+  float* stok = (float*)((char*)img8.data_ptr() + soff);
+  k_quant_tok<<<(int)T, 160, 0, at::cuda::getCurrentCUDAStream()>>>((const __nv_bfloat16*)x.data_ptr(), qtok, stok);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void gather_q8(torch::Tensor ecs, torch::Tensor counts, torch::Tensor img8, int64_t T, int64_t grid) {
+  TORCH_CHECK(!X2_ASC, "gather_q8: requires X2_ASC=0");
+  const c10::cuda::CUDAGuard dg(img8.device());
+  int sms = 0;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, img8.get_device());
+  const int64_t img_bytes = img8.numel() * img8.element_size();
+  const int64_t qoff = ((img_bytes / 2) + 127) & ~127LL;
+  const int64_t soff = qoff + (((T * D) + 127) & ~127LL);
+  char* qtok = (char*)img8.data_ptr() + qoff;
+  float* stok = (float*)((char*)img8.data_ptr() + soff);
+  k_gather_q8<<<grid > 0 ? (int)grid : 4 * sms, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      qtok, stok, (EC*)ecs.data_ptr(), counts.data_ptr<int>(), (char*)img8.data_ptr());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 std::vector<int64_t> config() {  // NWG1, NWG2, stages1, stages2, SMEM1, SMEM2, STAGE1, STAGE2, threads1, threads2
   return {Cfg<1>::NWG, MX_NWG2, Lay<1>::SS, Lay<2>::SS, Lay<1>::SMEM, Lay<2>::SMEM, Cfg<1>::STAGE, Cfg<2>::STAGE,
           32 * Cfg<1>::NCW + Cfg<1>::PTH, 32 * Cfg<2>::NCW + Cfg<2>::PTH, X2_PRE, X2_W8, X2_ASC, X2_W8G2};
@@ -1685,4 +1715,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("config", &config);
   m.def("preplace", &preplace);
   m.def("gather_w8", &gather_w8);
+  m.def("quant_tok", &quant_tok);
+  m.def("gather_q8", &gather_q8);
 }

@@ -149,6 +149,11 @@ def x2_ext():
             sys.path.insert(0, kdir)
         from moe_x2 import moe_x2 as X2
         d = {"X2_W8": "1", "X2_PRE": "0", "X2_ASC": "0", "X2_FASTEPI": "1", "X2_SLDS": "1"}
+        for ek, dk in (("ENG_MOE_X2_NS2", "MX_NS2"),
+                       ("ENG_MOE_X2_MMA2", "MX_MMA2"), ("ENG_MOE_X2_U2", "MX_U2")):
+            v = os.environ.get(ek, "").strip()
+            if v:
+                d[dk] = v
         broot = os.environ.get("MOE_X2_BUILD", os.path.join(os.path.dirname(kdir), "engine/build/moe_x2"))
         _X2 = X2.load(d, build_root=broot)
     return _X2
