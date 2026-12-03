@@ -236,10 +236,8 @@ bool WeightLoader::load_ranks(const std::vector<std::vector<std::string>>& rank_
           cursor += align_up(ts.nbytes);
         }
       }
+      // 2. Allocate contiguous slab & populate TensorView map
       slab.total_bytes = cursor;
-
-      // 2. Allocate contiguous slab & double-buffered 64 MiB pinned staging
-      void* stag[2] = {nullptr, nullptr};
 #ifndef FPR_CPU_STUB
       if (cudaSetDevice(r) != cudaSuccess) { fail("cudaSetDevice failed"); return; }
       if (!dry_verify_pread && cursor > 0) {
@@ -248,28 +246,13 @@ bool WeightLoader::load_ranks(const std::vector<std::vector<std::string>>& rank_
           return;
         }
       }
-      cudaStream_t stream{};
-      cudaEvent_t ev[2]{};
-      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-      for (int b = 0; b < 2; ++b) {
-        cudaHostAlloc(&stag[b], kChunk, cudaHostAllocDefault);
-        cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming);
-        cudaEventRecord(ev[b], stream);
-      }
 #else
       if (!dry_verify_pread && cursor > 0) {
         slab.base = std::aligned_alloc(kAlign, static_cast<size_t>(align_up(cursor)));
         if (!slab.base) { fail("aligned_alloc failed"); return; }
       }
-      for (int b = 0; b < 2; ++b) stag[b] = std::aligned_alloc(4096, kChunk);
 #endif
-
-      // 3. Stream every file via sequential pread() -> pinned staging -> async DMA
-      int cur_fd = -1;
-      std::string cur_file;
-      int buf_i = 0;
-      int64_t r_bytes = 0;
-
+      slab.tensors.reserve(jobs.size() * 2);
       for (const auto& jb : jobs) {
         const TensorSpec& ts = *jb.sp;
         TensorView tv;
@@ -279,55 +262,97 @@ bool WeightLoader::load_ranks(const std::vector<std::vector<std::string>>& rank_
         tv.dtype = ts.dtype;
         tv.device = r;
         slab.tensors[ts.key + ":" + ts.name] = std::move(tv);
-
-        if (ts.nbytes == 0) continue;
-        if (ts.file != cur_file) {
-          if (cur_fd >= 0) ::close(cur_fd);
-          std::string full = root_ + "/" + ts.file;
-          cur_fd = ::open(full.c_str(), O_RDONLY);
-          if (cur_fd < 0) { fail("open failed: " + full); break; }
-          cur_file = ts.file;
-        }
-
-        int64_t done = 0;
-        while (done < ts.nbytes) {
-          int64_t take = std::min(kChunk, ts.nbytes - done);
-#ifndef FPR_CPU_STUB
-          cudaEventSynchronize(ev[buf_i]);
-#endif
-          char* dst_h = static_cast<char*>(stag[buf_i]);
-          int64_t rd = 0;
-          while (rd < take) {
-            ssize_t n = ::pread(cur_fd, dst_h + rd, static_cast<size_t>(take - rd), ts.file_offset + done + rd);
-            if (n <= 0) { fail("pread failed on " + cur_file); break; }
-            rd += n;
-          }
-          if (!ok.load()) break;
-          if (!dry_verify_pread && slab.base) {
-            char* dst_d = static_cast<char*>(slab.base) + jb.slab_off + done;
-#ifndef FPR_CPU_STUB
-            cudaMemcpyAsync(dst_d, dst_h, static_cast<size_t>(take), cudaMemcpyHostToDevice, stream);
-            cudaEventRecord(ev[buf_i], stream);
-#else
-            std::memcpy(dst_d, dst_h, static_cast<size_t>(take));
-#endif
-          }
-          done += take;
-          r_bytes += take;
-          buf_i ^= 1;
-        }
-        if (!ok.load()) break;
       }
 
-      if (cur_fd >= 0) ::close(cur_fd);
+      // 3. Stream every file via parallel pread() -> double-buffered pinned staging -> async DMA (multi-thread per GPU)
+      int tpr = 4;
+      if (const char* ev = std::getenv("FPR_WL_THREADS_PER_RANK")) {
+        int v = std::atoi(ev);
+        if (v >= 1 && v <= 8) tpr = v;
+      }
+      const int64_t chunk_sz = (tpr >= 4) ? (16LL << 20) : (32LL << 20);
+      std::atomic<size_t> next_job{0};
+      std::atomic<int64_t> r_bytes{0};
+      auto worker_fn = [&]() {
+        void* stag[2] = {nullptr, nullptr};
 #ifndef FPR_CPU_STUB
-      cudaStreamSynchronize(stream);
-      for (int b = 0; b < 2; ++b) { cudaEventDestroy(ev[b]); cudaFreeHost(stag[b]); }
-      cudaStreamDestroy(stream);
+        if (cudaSetDevice(r) != cudaSuccess) { fail("cudaSetDevice failed"); return; }
+        cudaStream_t stream{};
+        cudaEvent_t ev[2]{};
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+        for (int b = 0; b < 2; ++b) {
+          cudaHostAlloc(&stag[b], static_cast<size_t>(chunk_sz), cudaHostAllocDefault);
+          cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming);
+          cudaEventRecord(ev[b], stream);
+        }
 #else
-      for (int b = 0; b < 2; ++b) std::free(stag[b]);
+        for (int b = 0; b < 2; ++b) stag[b] = std::aligned_alloc(4096, static_cast<size_t>(chunk_sz));
 #endif
-      tot_bytes.fetch_add(r_bytes);
+        int cur_fd = -1;
+        std::string cur_file;
+        int buf_i = 0;
+        int64_t local_bytes = 0;
+        for (;;) {
+          if (!ok.load()) break;
+          size_t idx = next_job.fetch_add(1);
+          if (idx >= jobs.size()) break;
+          const auto& jb = jobs[idx];
+          const TensorSpec& ts = *jb.sp;
+          if (ts.nbytes == 0) continue;
+          if (ts.file != cur_file) {
+            if (cur_fd >= 0) ::close(cur_fd);
+            std::string full = root_ + "/" + ts.file;
+            cur_fd = ::open(full.c_str(), O_RDONLY);
+            if (cur_fd < 0) { fail("open failed: " + full); break; }
+            cur_file = ts.file;
+          }
+          int64_t done = 0;
+          while (done < ts.nbytes) {
+            int64_t take = std::min(chunk_sz, ts.nbytes - done);
+#ifndef FPR_CPU_STUB
+            cudaEventSynchronize(ev[buf_i]);
+#endif
+            char* dst_h = static_cast<char*>(stag[buf_i]);
+            int64_t rd = 0;
+            while (rd < take) {
+              ssize_t n = ::pread(cur_fd, dst_h + rd, static_cast<size_t>(take - rd), ts.file_offset + done + rd);
+              if (n <= 0) { fail("pread failed on " + cur_file); break; }
+              rd += n;
+            }
+            if (!ok.load()) break;
+            if (!dry_verify_pread && slab.base) {
+              char* dst_d = static_cast<char*>(slab.base) + jb.slab_off + done;
+#ifndef FPR_CPU_STUB
+              cudaMemcpyAsync(dst_d, dst_h, static_cast<size_t>(take), cudaMemcpyHostToDevice, stream);
+              cudaEventRecord(ev[buf_i], stream);
+#else
+              std::memcpy(dst_d, dst_h, static_cast<size_t>(take));
+#endif
+            }
+            done += take;
+            local_bytes += take;
+            buf_i ^= 1;
+          }
+        }
+        if (cur_fd >= 0) ::close(cur_fd);
+#ifndef FPR_CPU_STUB
+        cudaStreamSynchronize(stream);
+        for (int b = 0; b < 2; ++b) { cudaEventDestroy(ev[b]); cudaFreeHost(stag[b]); }
+        cudaStreamDestroy(stream);
+#else
+        for (int b = 0; b < 2; ++b) std::free(stag[b]);
+#endif
+        r_bytes.fetch_add(local_bytes);
+      };
+      if (tpr == 1) {
+        worker_fn();
+      } else {
+        std::vector<std::thread> sub;
+        sub.reserve(tpr);
+        for (int w = 0; w < tpr; ++w) sub.emplace_back(worker_fn);
+        for (auto& w : sub) w.join();
+      }
+      tot_bytes.fetch_add(r_bytes.load());
       tot_tensors.fetch_add(static_cast<int64_t>(jobs.size()));
     });
   }
