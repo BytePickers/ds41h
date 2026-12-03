@@ -3505,6 +3505,15 @@ class Engine:
                 d["MX_MMA2"] = MOE_X2_MMA2
             if MOE_X2_U2:
                 d["MX_U2"] = MOE_X2_U2
+            for ek, dk in (("ENG_MOE_X2_W8_PIPE", "MX_W8_PIPE"), ("ENG_MOE_X2_G2_EARLY", "MX_G2_EARLY"),
+                           ("ENG_MOE_X2_PF1", "MX_PF1"), ("ENG_MOE_X2_PF2", "MX_PF2"),
+                           ("ENG_MOE_X2_L2P_W", "MX_L2P_W"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
+                           ("ENG_MOE_X2_SPOL", "MX_SPOL"), ("ENG_MOE_X2_YCS", "MX_YCS"),
+                           ("ENG_MOE_X2_NWG2", "MX_NWG2"), ("ENG_MOE_X2_DYN", "MX_DYN"),
+                           ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1")):
+                v = os.environ.get(ek, "").strip()
+                if v:
+                    d[dk] = v
             self._x2 = X2.load(d, build_root=os.environ.get("MOE_X2_BUILD", os.path.join(PHYS, "engine/build/moe_x2")))
         return self._x2
 

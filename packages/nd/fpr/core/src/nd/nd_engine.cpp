@@ -1089,7 +1089,7 @@ bool Engine::is_steady(const std::vector<StepBatch>& b, int64_t R, const StepHos
     }
   for (const auto& sb : b)
     for (const auto& se : sb.seqs)
-      if (se.kind != "decode" || se.n_rows != 4) return false;
+      if (se.kind != "decode" || se.n_rows != cfg_.k1) return false;
   // Zero-allocation structural equality of Steady.signature across all ranks
   const std::vector<StepBatch>& prev_b = inflight_->batches;
   if (b.size() != prev_b.size()) return false;

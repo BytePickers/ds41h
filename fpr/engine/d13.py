@@ -38,7 +38,8 @@ _ROUTE_STATS = os.environ.get("ENG_ROUTE_STATS", "")
 
 PHYS = os.environ.get("PHYS_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 W = 4
-K1 = 4                    # rows per decode sequence (k + 1, k = 3)
+SPEC_K = int(os.environ.get("FPR_SPEC_K", "3") or 3)
+K1 = SPEC_K + 1           # rows per decode sequence (k + 1)
 SW = 128                  # sliding window (si columns)
 CHECK = os.environ.get("ENG_D13_CHECK", "") == "1"     # debug: fallback steps compare rowexp's rows with the host tables
 DELTA_CAP = 65_536        # block-table delta entries per rank and step through pinned staging (more: direct copies)
@@ -923,7 +924,7 @@ class D13:
                 for se in sb.seqs:
                     s0 = pos[se.row0]
                     lo = max(se.replay_start, s0 - 127)
-                    need = range(lo // 32, (s0 + 2 * 3) // 32 + 1)      # (window_end = start + 2k + 1, exclusive)
+                    need = range(lo // 32, (s0 + 2 * SPEC_K) // 32 + 1)      # (window_end = start + 2k + 1, exclusive)
                     m = [b for b in need if b not in se.window_table]
                     if m:
                         miss.append((str(se.rid), s0, m))

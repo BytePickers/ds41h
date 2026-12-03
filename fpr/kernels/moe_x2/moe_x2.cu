@@ -112,7 +112,28 @@
 #define MX_U2 1  // GEMM2 stages per loop trip (only used when it divides the item's stage count, else 1)
 #endif
 #ifndef MX_SPOL
-#define MX_SPOL 1  // GEMM1 scale boxes with L2 evict_normal (the next stage reads the rest of the 32-B sectors)
+#define MX_SPOL 1  // GEMM1 scale boxes: 0 evict_first, 1 evict_normal, 2 evict_last
+#endif
+#ifndef MX_L2P_W
+#define MX_L2P_W 3  // TMA L2 promotion for weights (w13/w2): 0 NONE, 1 64B, 2 128B, 3 256B
+#endif
+#ifndef MX_L2P_S
+#define MX_L2P_S 3  // TMA L2 promotion for scales (s13): 0 NONE, 1 64B, 2 128B, 3 256B
+#endif
+#ifndef MX_W8_PIPE
+#define MX_W8_PIPE 0  // R7: cross-stage WGMMA pipelining + early empty release in run_item_w8 (bit-exact)
+#endif
+#ifndef MX_G2_EARLY
+#define MX_G2_EARLY 0  // R7: early empty release after last ldsm in GEMM2 mma.sync path (bit-exact)
+#endif
+#ifndef MX_PF1
+#define MX_PF1 0  // R7: cp.async.bulk.prefetch.tensor.2d.L2 in producer<1> before mbar_wait(empty)
+#endif
+#ifndef MX_PF2
+#define MX_PF2 0  // R7: cp.async.bulk.prefetch.L2 in producer<2> before mbar_wait(empty)
+#endif
+#ifndef MX_YCS
+#define MX_YCS 0  // R7: streaming st.global.cs.v4.u32 for GEMM2 Y epilogue stores
 #endif
 #ifndef MX_S1
 #define MX_S1 0  // GEMM1 ring stages (0 = as many as fit)
@@ -295,6 +316,16 @@ __device__ __forceinline__ void tma2d(uint32_t dst, const CUtensorMap* tm, int c
       "l"(tm), "r"(c0), "r"(c1), "r"(mbar), "l"(pol)
       : "memory");
 }
+__device__ __forceinline__ void bulk_prefetch(const void* src, unsigned bytes, uint64_t pol) {
+  asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;" ::"l"(src), "r"(bytes), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void tma2d_prefetch(const CUtensorMap* tm, int c0, int c1, uint64_t pol) {
+  asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile.L2::cache_hint [%0, {%1, %2}], %3;"
+               ::"l"(tm), "r"(c0), "r"(c1), "l"(pol) : "memory");
+}
+__device__ __forceinline__ void st_cs_v4(void* dst, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
 __device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -462,7 +493,8 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
                                          const Plan& pl) {
   using C = Cfg<MODE>;
   using L = Lay<MODE>;
-  const uint64_t pw = pol_first(), pb = pol_last(), psc = MX_SPOL ? pol_normal() : pw;
+  const uint64_t pw = pol_first(), pb = pol_last(), pn = pol_normal();
+  const uint64_t psc = MX_SPOL == 2 ? pb : MX_SPOL == 1 ? pn : pw;
   const int nitems = pl.nec * C::Q, G = gridDim.x, bx = blockIdx.x;
   long it = 0;
   int seq = 0, k = 0;
@@ -520,6 +552,33 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
       const int s = it % L::SS;
       if (it >= L::SS) {
         flush();
+        if constexpr (MODE == 1 && MX_PF1 && !MX_NOW && !MX_NOSTREAM) {
+          const int rg = e * 1152 + C::BR * q, ru = rg + IR;
+          if (CH == 8) {
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+              const int c0 = ch * 256 + hh * 128;
+              tma2d_prefetch(&a.tmw, c0, rg, pn);
+              tma2d_prefetch(&a.tmw, c0, ru, pn);
+            }
+          } else if (CH == 4) {
+            tma2d_prefetch(&a.tmw, ch * 128, rg, pn);
+            tma2d_prefetch(&a.tmw, ch * 128, ru, pn);
+          } else {
+            tma2d_prefetch(&a.tmw64, ch * 64, rg, pn);
+            tma2d_prefetch(&a.tmw64, ch * 64, ru, pn);
+          }
+          const int cs = (ch * CH * 2) & ~15;
+          tma2d_prefetch(&a.tms, cs, rg, psc);
+          tma2d_prefetch(&a.tms, cs, ru, psc);
+        } else if constexpr (MODE == 2 && MX_PF2 && !MX_NOW && !MX_NOSTREAM) {
+          const long long rr = (long long)e * D + C::BR * q;
+          if (CH == 9)
+            bulk_prefetch(a.w + rr * (IR / 2), (unsigned)(C::BR * (IR / 2)), pn);
+          else
+            tma2d_prefetch(&a.tmw, ch * 48, (int)rr, pn);
+          bulk_prefetch(a.s + rr * 18, (unsigned)C::S_BYTES, pn);
+        }
         mbar_wait(smem_u32(empty + s), ((it / L::SS) + 1) & 1);
       }
       char* st = ring + (size_t)s * C::STAGE;
@@ -597,7 +656,7 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
 // one stage of an item on the consumer side: CH k64 steps of dequant + 4 wgmma each
 template <int MODE, int N, int CH, bool REL, bool MMA>
 __device__ __forceinline__ void stage_body(const char* st, int ch, float (&acc)[2][N / 2], int& pend, uint64_t* empty, int c,
-                                           int t) {
+                                           int t, int cur_s = -1) {
   using C = Cfg<MODE>;
   const int w = t >> 5, lane = t & 31, g = lane >> 2, lr = lane & 7, mi = lane >> 3;
   const uint32_t aB = smem_u32(st), aA = aB + C::OFF_A;
@@ -670,6 +729,12 @@ __device__ __forceinline__ void stage_body(const char* st, int ch, float (&acc)[
         if (lane == 0) mbar_arrive(smem_u32(empty + pend));
         pend = -1;
       }
+      if constexpr (MX_G2_EARLY && MODE == 2) {
+        if (kb == CH - 1 && cur_s >= 0) {
+          __syncwarp();
+          if (lane == 0) mbar_arrive(smem_u32(empty + cur_s));
+        }
+      }
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         unsigned f0[4], f1[4];
@@ -731,15 +796,17 @@ __device__ __forceinline__ void run_item(const Args<MODE>& a, char* ring, uint64
       if (lc + u > pr) mbar_wait(smem_u32(full + s), (it / L::SS) & 1);
       const char* st = ring + (size_t)s * C::STAGE;
       if (u == 0)
-        stage_body<MODE, N, CH, false, MMA>(st, lc + u, acc, pend, empty, c, t);
+        stage_body<MODE, N, CH, false, MMA>(st, lc + u, acc, pend, empty, c, t, (u == U - 1) ? s : -1);
       else
-        stage_body<MODE, N, CH, true, MMA>(st, lc + u, acc, pend, empty, c, t);
+        stage_body<MODE, N, CH, true, MMA>(st, lc + u, acc, pend, empty, c, t, (u == U - 1) ? s : -1);
       pend = s;
       it += KSP;
     }
-    wg_wait<0>();
-    __syncwarp();
-    if (lane == 0) mbar_arrive(smem_u32(empty + pend));
+    if constexpr (!(MX_G2_EARLY && MODE == 2 && MMA)) {
+      wg_wait<0>();
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(empty + pend));
+    }
   }
   if (MMA) {
 #pragma unroll
@@ -798,8 +865,14 @@ __device__ __forceinline__ void run_item(const Args<MODE>& a, char* ring, uint64
             stg[(8 * nb + 2 * tq + jj - t0) * 16 + g + 8 * rs] = __float2bfloat16_rn(acc[0][4 * nb + 2 * rs + jj] * (1.f / 256.f));
       __syncwarp();
       const int n = t0 + (lane >> 1);
-      if (n < N && n < enr)
-        *(uint4*)(a.yout + (size_t)(eslot + n) * D + row0 + 8 * (lane & 1)) = *(const uint4*)(stg + (lane >> 1) * 16 + 8 * (lane & 1));
+      if (n < N && n < enr) {
+        const uint4 v_ = *(const uint4*)(stg + (lane >> 1) * 16 + 8 * (lane & 1));
+        void* dp_ = a.yout + (size_t)(eslot + n) * D + row0 + 8 * (lane & 1);
+        if constexpr (MX_YCS)
+          st_cs_v4(dp_, v_);
+        else
+          *(uint4*)dp_ = v_;
+      }
     }
   }
 }
@@ -959,6 +1032,132 @@ __device__ __forceinline__ void stage_w8(const Args<1>& a, const char* st, int c
   }
 }
 
+// R7: Cross-stage WGMMA pipelined stage_w8 (PS == 2, !X2_ASC, !X2_LOOP, KSP == 1; 100% bit-exact)
+template <int N, int CH>
+__device__ __forceinline__ void stage_w8_pipe(const Args<1>& a, const char* st, int ch, int cur_s, float (&acc)[N / 2],
+                                              float (&P)[W8G1<N>::PS][W8G1<N>::NB][N / 2], float (&pg)[W8G1<N>::NB],
+                                              float (&ph)[W8G1<N>::NB], bool& has_prev, int& prev_s, uint64_t* empty, int c,
+                                              int t, long long& tdep) {
+  using C = Cfg<1>;
+  constexpr int PS = W8G1<N>::PS, GS = W8G1<N>::GS, NB = W8G1<N>::NB, NG = CH / GS;
+  static_assert(PS == 2 && (NG & 1) == 0, "stage_w8_pipe requires PS == 2 and even NG");
+  const int w = t >> 5, lane = t & 31, g = lane >> 2, lr = lane & 7, mi = lane >> 3;
+  const uint32_t aB = smem_u32(st), aA = aB + C::OFF_A;
+  const unsigned dlo0 = ((aB + C::OFF_B) & 0x3FFFFu) >> 4;
+  const unsigned dlo = MX_UNIF ? __shfl_sync(~0u, dlo0, 0) : dlo0;
+  unsigned sg[4] = {0, 0, 0, 0}, sh[4] = {0, 0, 0, 0};
+  const char* spg = st + C::OFF_S + (32 * c + 8 * w + g) * 16 + ((ch * CH * 2) & 15);
+  if (!X2_SLDS) {
+    const int rr = 32 * c + 8 * w + g, soff = (ch * CH * 2) & 15;
+    const char* sp = st + C::OFF_S + rr * 16 + soff;
+    if (CH == 8) {
+      const uint4 vg = *(const uint4*)sp, vh = *(const uint4*)(sp + C::BR * 16);
+      sg[0] = vg.x, sg[1] = vg.y, sg[2] = vg.z, sg[3] = vg.w, sh[0] = vh.x, sh[1] = vh.y, sh[2] = vh.z, sh[3] = vh.w;
+    } else {
+      const uint2 vg = *(const uint2*)sp, vh = *(const uint2*)(sp + C::BR * 16);
+      sg[0] = vg.x, sg[1] = vg.y, sh[0] = vh.x, sh[1] = vh.y;
+    }
+  }
+  auto sfl = [&](const unsigned(&sv)[4], int bi) -> float {
+    const unsigned u = sv[bi >> 2];
+    const int k = bi & 3;
+    if (X2_SFMA) {
+      unsigned x = u;
+      if (k) x = X2_KREG ? __umulhi(u, a.km[3 + k]) : u >> (8 * k);
+      return __uint_as_float(X2_KREG ? x * a.km[2] : x << 23);
+    }
+    const unsigned b = __byte_perm(u, 0, 0x4440 + k);
+    return __uint_as_float(b * (1u << 23) + (6u << 23));
+  };
+  auto lo8 = [&](unsigned wd) { return fp4_lo_e4m3(wd); };
+  auto hi8 = [&](unsigned wd) -> unsigned {
+    if (X2_PRE && X2_KREG) return ((wd * a.km[0]) & 0x8c8c8c8cu) | (__umulhi(wd, a.km[1]) & 0x10101010u);
+    return fp4_hi_e4m3(wd);
+  };
+  auto words = [&](unsigned(&wv)[4], int kb) {
+    const int m = mi & 1, r = 32 * c + 8 * w + lr, h = kb >> 2, chunk = 2 * (kb & 3) + (mi >> 1);
+    ldsm_x4(wv, aA + (unsigned)(((h * 2 + m) * C::BR + r) * 128 + ((chunk ^ (r & 7)) << 4)));
+  };
+  auto fold = [&](const float(&Q)[NB][N / 2], const float* fg, const float* fh) {
+#pragma unroll
+    for (int j = 0; j < NB; ++j) {
+      if (X2_ABL == 2) {
+        acc[j % (N / 2)] += Q[j][j % (N / 2)] + fg[j] + fh[j];
+        continue;
+      }
+#pragma unroll
+      for (int i = 0; i < N / 2; ++i) {
+        float sc = fabsf((i & 2) ? fh[j] : fg[j]);
+        acc[i] = fmaf(Q[j][i], sc, acc[i]);
+      }
+    }
+  };
+  auto waitp1 = [&](float(&Q)[NB][N / 2]) {
+    const long long t0 = X2_PROF ? clock64() : 0;
+    wg_wait<1>();
+#pragma unroll
+    for (int j = 0; j < NB; ++j) reg_fence(Q[j]);
+    if (X2_PROF) tdep += clock64() - t0;
+  };
+  unsigned wv[2][4];
+  words(wv[0], 0);
+#pragma unroll
+  for (int gi = 0; gi < NG; ++gi) {
+    unsigned A[NB][4];
+    float cg[NB], chh[NB];
+#pragma unroll
+    for (int ss = 0; ss < GS; ++ss) {
+      const int kb = gi * GS + ss;
+      if (kb + 1 < CH) words(wv[(kb + 1) & 1], kb + 1);
+      const unsigned* cw = wv[kb & 1];
+      if (X2_ABL == 3) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) A[2 * ss][q] = cw[q] & 0x7f7f7f7fu, A[2 * ss + 1][q] = cw[q] & 0x1f1f1f1fu;
+      } else {
+        A[2 * ss][0] = lo8(cw[0]), A[2 * ss][1] = lo8(cw[1]), A[2 * ss][2] = hi8(cw[0]), A[2 * ss][3] = hi8(cw[1]);
+        A[2 * ss + 1][0] = lo8(cw[2]), A[2 * ss + 1][1] = lo8(cw[3]), A[2 * ss + 1][2] = hi8(cw[2]), A[2 * ss + 1][3] = hi8(cw[3]);
+      }
+      if (X2_SLDS) {
+        const unsigned ug = *(const unsigned short*)(spg + 2 * kb), uh = *(const unsigned short*)(spg + C::BR * 16 + 2 * kb);
+        cg[2 * ss] = __uint_as_float(ug * a.km[2]), cg[2 * ss + 1] = __uint_as_float(__umulhi(ug, a.km[4]) * a.km[2]);
+        chh[2 * ss] = __uint_as_float(uh * a.km[2]), chh[2 * ss + 1] = __uint_as_float(__umulhi(uh, a.km[4]) * a.km[2]);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          cg[2 * ss + j] = X2_ABL == 4 ? 1.f + j : sfl(sg, 2 * kb + j);
+          chh[2 * ss + j] = X2_ABL == 4 ? 2.f + j : sfl(sh, 2 * kb + j);
+        }
+      }
+    }
+    const int ps = gi & 1, j0 = gi * NB;
+    if (X2_ABL == 1) {
+#pragma unroll
+      for (int q = 0; q < 4; ++q) P[ps][0][q % (N / 2)] += __uint_as_float((A[0][q] ^ A[NB - 1][q]) & 0x3f7fffffu);
+    } else {
+      wg_fence();
+#pragma unroll
+      for (int j = 0; j < NB; ++j) {
+        const int jj = j0 + j;
+        WgF8<N>::mma(P[ps][j], A[j], dlo + (unsigned)((jj >> 2) * N * 8 + (jj & 3) * 2));
+      }
+      wg_commit();
+    }
+    if (gi > 0) {
+      waitp1(P[(gi - 1) & 1]);
+      fold(P[(gi - 1) & 1], pg, ph);
+    } else if (has_prev) {
+      waitp1(P[1]);
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(empty + prev_s));
+      fold(P[1], pg, ph);
+    }
+#pragma unroll
+    for (int j = 0; j < NB; ++j) pg[j] = cg[j], ph[j] = chh[j];
+  }
+  has_prev = true;
+  prev_s = cur_s;
+}
+
 // X2_LOOP: one stage of a GEMM1 item as a runtime loop over trips of 2 k64 steps (ptxas: no wgmma group may be in flight
 // across the back edge, so each trip ends with wait_group 0)
 template <int N, int CH>
@@ -1049,22 +1248,60 @@ __device__ __forceinline__ void run_item_w8(const Args<1>& a, char* ring, uint64
   for (int i = 0; i < N / 2; ++i) acc[i] = 0.f;
   float P[W8G1<N>::PS][W8G1<N>::NB][N / 2];
   long itl = it;  // a register copy (the reference spilled to local memory)
-  for (int lc = pr; lc < NCH; lc += KSP) {
-    const int s = itl % L::SS;
-    if (lc > pr) {
-      const long long t0 = X2_PROF ? clock64() : 0;
-      mbar_wait(smem_u32(full + s), (itl / L::SS) & 1);
-      if (X2_PROF) pf[0] += clock64() - t0;
+  constexpr bool USE_PIPE = MX_W8_PIPE && (W8G1<N>::PS == 2) && !X2_LOOP && !X2_ASC && (KSP == 1);
+  if constexpr (USE_PIPE) {
+    constexpr int NB = W8G1<N>::NB;
+    float pg[NB], ph[NB];
+#pragma unroll
+    for (int j = 0; j < NB; ++j) pg[j] = 0.f, ph[j] = 0.f;
+    bool has_prev = false;
+    int prev_s = -1;
+    for (int lc = 0; lc < NCH; ++lc) {
+      const int s = itl % L::SS;
+      if (lc > 0) {
+        const long long t0 = X2_PROF ? clock64() : 0;
+        mbar_wait(smem_u32(full + s), (itl / L::SS) & 1);
+        if (X2_PROF) pf[0] += clock64() - t0;
+      }
+      const long long ts0 = X2_PROF ? clock64() : 0;
+      stage_w8_pipe<N, CH>(a, ring + (size_t)s * C::STAGE, lc, s, acc, P, pg, ph, has_prev, prev_s, empty, c, t, pf[1]);
+      if (X2_PROF) pf[2] += CH, pf[3] += clock64() - ts0;
+      ++itl;
     }
-    const long long ts0 = X2_PROF ? clock64() : 0;
-    if constexpr (X2_LOOP)
-      stage_w8_loop<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, c, t, pf[1]);
-    else
-      stage_w8<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, P, c, t, pf[1]);
-    if (X2_PROF) pf[2] += CH, pf[3] += clock64() - ts0;
+    const long long t0 = X2_PROF ? clock64() : 0;
+    wg_wait<0>();
+#pragma unroll
+    for (int j = 0; j < NB; ++j) reg_fence(P[1][j]);
+    if (X2_PROF) pf[1] += clock64() - t0;
     __syncwarp();
-    if (lane == 0) mbar_arrive(smem_u32(empty + s));
-    itl += KSP;
+    if (lane == 0) mbar_arrive(smem_u32(empty + prev_s));
+#pragma unroll
+    for (int j = 0; j < NB; ++j) {
+      if (X2_ABL == 2) {
+        acc[j % (N / 2)] += P[1][j][j % (N / 2)] + pg[j] + ph[j];
+        continue;
+      }
+#pragma unroll
+      for (int i = 0; i < N / 2; ++i) acc[i] = fmaf(P[1][j][i], fabsf((i & 2) ? ph[j] : pg[j]), acc[i]);
+    }
+  } else {
+    for (int lc = pr; lc < NCH; lc += KSP) {
+      const int s = itl % L::SS;
+      if (lc > pr) {
+        const long long t0 = X2_PROF ? clock64() : 0;
+        mbar_wait(smem_u32(full + s), (itl / L::SS) & 1);
+        if (X2_PROF) pf[0] += clock64() - t0;
+      }
+      const long long ts0 = X2_PROF ? clock64() : 0;
+      if constexpr (X2_LOOP)
+        stage_w8_loop<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, c, t, pf[1]);
+      else
+        stage_w8<N, CH>(a, ring + (size_t)s * C::STAGE, lc, acc, P, c, t, pf[1]);
+      if (X2_PROF) pf[2] += CH, pf[3] += clock64() - ts0;
+      __syncwarp();
+      if (lane == 0) mbar_arrive(smem_u32(empty + s));
+      itl += KSP;
+    }
   }
   it = itl;
   constexpr float EPI = X2_SFMA ? 64.f : 1.f;  // X2_SFMA: the fold used 2^(s - 127)
@@ -1567,14 +1804,20 @@ static PFN_cuTensorMapEncodeTiled_v12000 tmap_encode() {
   }
   return fn;
 }
+static CUtensorMapL2promotion l2p_of(int m) {
+  if (m == 0) return CU_TENSOR_MAP_L2_PROMOTION_NONE;
+  if (m == 1) return CU_TENSOR_MAP_L2_PROMOTION_L2_64B;
+  if (m == 2) return CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+  return CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+}
 static CUtensorMap tmap2d(const void* base, CUtensorMapDataType ty, int esz, uint64_t inner, uint64_t rows, uint32_t box0,
-                          uint32_t box1, CUtensorMapSwizzle sw) {
+                          uint32_t box1, CUtensorMapSwizzle sw, int l2p = 3) {
   CUtensorMap m;
   cuuint64_t dims[2] = {(cuuint64_t)inner, (cuuint64_t)rows};
   cuuint64_t strides[1] = {(cuuint64_t)(inner * esz)};
   cuuint32_t box[2] = {box0, box1}, es[2] = {1, 1};
   CUresult r = tmap_encode()(&m, ty, 2, const_cast<void*>(base), dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, sw,
-                             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                             l2p_of(l2p), CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", (int)r);
   return m;
 }
@@ -1620,9 +1863,9 @@ void gemm1(torch::Tensor w13, torch::Tensor s13, torch::Tensor ecs, torch::Tenso
   a.prof = prof.has_value() ? (unsigned long long*)prof->data_ptr() : nullptr;
   a.km[0] = 4u, a.km[1] = 1u << 30, a.km[2] = 1u << 23, a.km[3] = 0u, a.km[4] = 1u << 24, a.km[5] = 1u << 16, a.km[6] = 1u << 8;
   const uint64_t rows = (uint64_t)w13.size(0) * 1152;
-  a.tmw = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 128, C::BR, CU_TENSOR_MAP_SWIZZLE_128B);
-  a.tmw64 = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 64, C::BR, CU_TENSOR_MAP_SWIZZLE_64B);
-  a.tms = tmap2d(s13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, C::BR, CU_TENSOR_MAP_SWIZZLE_NONE);
+  a.tmw = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 128, C::BR, CU_TENSOR_MAP_SWIZZLE_128B, MX_L2P_W);
+  a.tmw64 = tmap2d(w13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 2, rows, 64, C::BR, CU_TENSOR_MAP_SWIZZLE_64B, MX_L2P_W);
+  a.tms = tmap2d(s13.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, D / 32, rows, 16, C::BR, CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_S);
   launch<1>(a, grid, w13.get_device());
 }
 // raw w2 [E, 5120, 288] / s2 [E, 5120, 18] uint8; himg = GEMM1's H image; yout bf16 [slots, 5120]; ctr as gemm1
@@ -1639,7 +1882,7 @@ void gemm2(torch::Tensor w2, torch::Tensor s2, torch::Tensor ecs, torch::Tensor 
   a.h8 = (char*)himg.data_ptr(), a.hsc = X2_W8G2 ? hsc.data_ptr<float>() : nullptr;
   a.km[0] = 4u, a.km[1] = 1u << 30, a.km[2] = 1u << 23, a.km[3] = 0u, a.km[4] = 1u << 24, a.km[5] = 1u << 16, a.km[6] = 1u << 8;
   a.tmw = tmap2d(w2.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT16, 2, IR / 4, (uint64_t)w2.size(0) * D, 48, C::BR,
-                 CU_TENSOR_MAP_SWIZZLE_NONE);
+                 CU_TENSOR_MAP_SWIZZLE_NONE, MX_L2P_W);
   launch<2>(a, grid, w2.get_device());
 }
 

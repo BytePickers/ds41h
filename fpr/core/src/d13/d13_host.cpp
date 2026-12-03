@@ -396,7 +396,7 @@ bool D13Host::steady_batches(const std::vector<StepBatch>& b, const std::vector<
                              const std::vector<std::string>& structured) const {
   for (const auto& sb : b)
     for (const auto& se : sb.seqs) {
-      if (se.kind != "decode" || se.n_rows != 4) return false;
+      if (se.kind != "decode" || se.n_rows != cfg_.k1) return false;
       if (std::find(structured.begin(), structured.end(), se.rid) != structured.end()) return false;
     }
   if (b.size() != prev.size()) return false;   // signature(batches) != signature(inflight.batches)

@@ -150,7 +150,13 @@ def x2_ext():
         from moe_x2 import moe_x2 as X2
         d = {"X2_W8": "1", "X2_PRE": "0", "X2_ASC": "0", "X2_FASTEPI": "1", "X2_SLDS": "1"}
         for ek, dk in (("ENG_MOE_X2_NS2", "MX_NS2"),
-                       ("ENG_MOE_X2_MMA2", "MX_MMA2"), ("ENG_MOE_X2_U2", "MX_U2")):
+                       ("ENG_MOE_X2_MMA2", "MX_MMA2"), ("ENG_MOE_X2_U2", "MX_U2"),
+                       ("ENG_MOE_X2_W8_PIPE", "MX_W8_PIPE"), ("ENG_MOE_X2_G2_EARLY", "MX_G2_EARLY"),
+                       ("ENG_MOE_X2_PF1", "MX_PF1"), ("ENG_MOE_X2_PF2", "MX_PF2"),
+                       ("ENG_MOE_X2_L2P_W", "MX_L2P_W"), ("ENG_MOE_X2_L2P_S", "MX_L2P_S"),
+                       ("ENG_MOE_X2_SPOL", "MX_SPOL"), ("ENG_MOE_X2_YCS", "MX_YCS"),
+                       ("ENG_MOE_X2_NWG2", "MX_NWG2"), ("ENG_MOE_X2_DYN", "MX_DYN"),
+                       ("ENG_MOE_X2_B1", "MX_B1"), ("ENG_MOE_X2_NWG1", "MX_NWG1")):
             v = os.environ.get(ek, "").strip()
             if v:
                 d[dk] = v

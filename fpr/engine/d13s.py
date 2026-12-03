@@ -35,6 +35,7 @@ MODE = os.environ.get("ENG_D13S", "")
 CHECK_EVERY = int(os.environ.get("ENG_D13S_CHECK_EVERY", "0"))
 W = 4
 NRING = 4                     # pinned result sets (a set is reused 4 steps later; extraction happens 1 step later)
+K1 = int(os.environ.get("FPR_SPEC_K", "3") or 3) + 1
 _EXT = None
 
 
@@ -88,7 +89,7 @@ class Steady:
         c = getattr(hsd, "cur", None)
         ok = (prev == sig and c is not None and getattr(hsd, "prep", "1") != "0" and getattr(hsd, "pool", False)
               and not H.bm_step and not getattr(hsd, "bm_any", False) and not H.grammar
-              and all(se.kind == "decode" and se.n_rows == 4 for sb in batches for se in sb.seqs))
+              and all(se.kind == "decode" and se.n_rows == K1 for sb in batches for se in sb.seqs))
         if not ok:
             self.stats["not_steady"] += 1
             return
@@ -164,7 +165,7 @@ def _live_methods():
         if H.bm_step or H.grammar or getattr(hsd, "bm_any", False) or getattr(hsd, "prep", "1") == "0" \
                 or not getattr(hsd, "pool", False) or not H.hsd_on or hsd.cur is None:
             return False
-        if not all(se.kind == "decode" and se.n_rows == 4 for sb in batches for se in sb.seqs):
+        if not all(se.kind == "decode" and se.n_rows == K1 for sb in batches for se in sb.seqs):
             return False
         if getattr(self.d13.E, "NANCHECK", False) or any(se.rid in H.structured for sb in batches for se in sb.seqs):
             return False
