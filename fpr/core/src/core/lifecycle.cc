@@ -861,6 +861,7 @@ UpdateOut Lifecycle::update_from_output(const SchedOut& so, const ModelOut& mo, 
       if (r->spec_decode_metrics) {
         int64_t adj = nd - (so.num_invalid_spec_tokens.empty() ? 0 : inval);
         auto& m = *r->spec_decode_metrics;
+        if ((size_t)na >= m.histogram.size()) m.histogram.resize((size_t)na + 1, 0);
         m.histogram[(size_t)na] += 1;
         m.num_draft_tokens += adj;
         if (cfg_.spec_decode_metrics_level == "detailed") {

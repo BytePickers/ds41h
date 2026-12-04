@@ -268,8 +268,13 @@ static std::string check_images(const std::vector<Image>& images, int64_t prompt
 }
 
 Status RankScheduler::add_request(const Request& r, std::string* why) {
-  return add(r.rid, (int64_t)r.prompt_ids.size(), r.sampling.max_tokens, r.arrival, r.priority, r.sampling.prompt_logprobs,
-             r.forced, r.images, r.block_hashes, why);
+  Status s = add(r.rid, (int64_t)r.prompt_ids.size(), r.sampling.max_tokens, r.arrival, r.priority, r.sampling.prompt_logprobs,
+                 r.forced, r.images, r.block_hashes, why);
+  if (s == Status::OK && r.structured) {
+    auto it = reqs.find(r.rid);
+    if (it != reqs.end()) it->second->c1_wide_ok = false;
+  }
+  return s;
 }
 
 Status RankScheduler::add(const Rid& rid, int64_t prompt_len, int64_t max_new_tokens, double arrival, int32_t priority,
