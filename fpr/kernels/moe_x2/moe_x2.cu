@@ -1665,9 +1665,9 @@ __global__ void __launch_bounds__(32 * Cfg<MODE>::NCW + Cfg<MODE>::PTH, 1) k_mx(
   if (warp >= C::NCW) {
     // setmaxnreg moves registers only inside the CTA's launch allocation:
     //   MODE 2 / KS1 (640 th x 96 = 61,440): 512 x 112 + 128 x 32 = 61,440
-    //   MODE 1 G1_PTH128 (512 th x 128 = 65,536): 384 x 152..160 + 128 x 24 <= 64,512
+    //   MODE 1 G1_PTH128 (512 th x 128 = 65,536): 384 x 160 + 128 x 32 = 65,536 (R8F: cuts producer<1> spills 128->72 B)
     if constexpr (C::PTH == 128) {
-      if constexpr (MODE == 1 && !MX_KS1)
+      if constexpr (MODE == 1 && !MX_KS1 && X2_G1_CREG > 160)
         asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" ::: "memory");
       else
         asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");

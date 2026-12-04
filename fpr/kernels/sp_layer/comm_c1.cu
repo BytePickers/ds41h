@@ -467,9 +467,10 @@ __device__ __forceinline__ void st_wt_u32(void* p, unsigned v) {
 }
 __device__ __forceinline__ uint4 combine16(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                            const __nv_bfloat16* __restrict__ sh, int t, int H, int d0) {
-  int sl[6];
-#pragma unroll
-  for (int k = 0; k < 6; ++k) sl[k] = slotmap[6 * t + k];
+  const int2 sm0 = __ldg((const int2*)(slotmap + 6 * t));
+  const int2 sm1 = __ldg((const int2*)(slotmap + 6 * t + 2));
+  const int2 sm2 = __ldg((const int2*)(slotmap + 6 * t + 4));
+  const int sl[6] = {sm0.x, sm0.y, sm1.x, sm1.y, sm2.x, sm2.y};
   float acc[8];
 #pragma unroll
   for (int q = 0; q < 8; ++q) acc[q] = 0.f;
@@ -485,7 +486,7 @@ __device__ __forceinline__ uint4 combine16(const __nv_bfloat16* __restrict__ Y, 
       acc[2 * q] += f.x, acc[2 * q + 1] += f.y;
     }
   }
-  const uint4 sv = sh ? *(const uint4*)(sh + (size_t)t * H + d0) : make_uint4(0, 0, 0, 0);
+  const uint4 sv = sh ? ld_cs_v4(sh + (size_t)t * H + d0) : make_uint4(0, 0, 0, 0);
   const __nv_bfloat162* hs = (const __nv_bfloat162*)&sv;
   uint4 o;
   __nv_bfloat162* ho = (__nv_bfloat162*)&o;
@@ -505,6 +506,10 @@ __device__ __forceinline__ bool has_sent(unsigned u) { return (u & 0xffffu) == 0
 struct LPeersB {
   __nv_bfloat16* buf[W];
 };
+template <typename T>
+__device__ __forceinline__ T* peer_mux4(T* const (&a)[W], int s) {
+  return s == 0 ? a[0] : (s == 1 ? a[1] : (s == 2 ? a[2] : a[3]));
+}
 __global__ void __launch_bounds__(THR) k_rs_cpushl(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                                    const __nv_bfloat16* __restrict__ sh, int R, int H, int rank, LPeersB p,
                                                    unsigned* __restrict__ tick, __nv_bfloat162* __restrict__ out,
@@ -517,7 +522,7 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl(const __nv_bfloat16* __restri
   const int nth = gridDim.x * THR, tid = blockIdx.x * THR + threadIdx.x;
   for (int d = 1; d < W; ++d) {   // push the other ranks' real rows
     const int s = (rank + d) % W;
-    uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
+    uint4* dst = (uint4*)(peer_mux4(p.buf, s) + ((size_t)(par * W + rank) * R) * H);
     for (int i = tid; i < n16; i += nth) {
       const int t = s * R + i / per;
       if (!real_row(gr, t)) continue;
@@ -526,7 +531,7 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl(const __nv_bfloat16* __restri
       dst[i] = o;
     }
   }
-  uint4* mine = (uint4*)(p.buf[rank] + (size_t)par * W * R * H);
+  uint4* mine = (uint4*)(peer_mux4(p.buf, rank) + (size_t)par * W * R * H);
   for (int i = tid; i < n16; i += nth) {   // my real rows
     const int t = rank * R + i / per;
     if (!real_row(gr, t)) continue;
@@ -560,8 +565,8 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl(const __nv_bfloat16* __restri
   __syncthreads();
   if (threadIdx.x == 0) tick[blockIdx.x] += 1u;
 }
-// R8: remote-only Lamport combine+push with 3-peer parallel NVLink CTA partitioning (blockIdx.x / nc) + ld.cs + st.wt (bit-exact)
-__global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
+// R8F: remote-only Lamport combine+push with 3-peer parallel NVLink CTA partitioning + scalar peer mux + ld.cs + st.wt (STACK: 0, bit-exact)
+__global__ void __launch_bounds__(THR, 2) k_rs_cpushl_push(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                                         const __nv_bfloat16* __restrict__ sh, int R, int H, int rank, LPeersB p,
                                                         unsigned* __restrict__ tick, const unsigned char* __restrict__ gr) {
   pdl_wait();
@@ -574,7 +579,7 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __r
     const int d = 1 + (blockIdx.x % (W - 1));
     const int b = blockIdx.x / (W - 1);
     const int s = (rank + d) % W;
-    uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
+    uint4* dst = (uint4*)(peer_mux4(p.buf, s) + ((size_t)(par * W + rank) * R) * H);
     const int nth = nc * THR, tid = b * THR + threadIdx.x;
     for (int i = tid; i < n16; i += nth) {
       const int row = i / per, col = i - row * per;
@@ -588,7 +593,7 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __r
     const int nth = gridDim.x * THR, tid = blockIdx.x * THR + threadIdx.x;
     for (int d = 1; d < W; ++d) {
       const int s = (rank + d) % W;
-      uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
+      uint4* dst = (uint4*)(peer_mux4(p.buf, s) + ((size_t)(par * W + rank) * R) * H);
       for (int i = tid; i < n16; i += nth) {
         const int row = i / per, col = i - row * per;
         const int t = s * R + row;
@@ -602,39 +607,43 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __r
   __syncthreads();
   if (threadIdx.x == 0) tick[blockIdx.x] += 1u;
 }
-// R8E: epoch-free unrolled ld.cs + st.wt AG push of f rows (bit-exact; waits for k_frow PDL before reading src!)
-__global__ void __launch_bounds__(THR) k_ag_push_noep(const uint4* __restrict__ src, int R, int RB, int rank, Peers p) {
+// R8E/R8F: epoch-free unrolled ld.cs + st.wt AG push of f rows with scalar peer mux (STACK: 0, bit-exact)
+__global__ void __launch_bounds__(THR, 2) k_ag_push_noep(const uint4* __restrict__ src, int R, int RB, int rank, Peers p) {
   asm volatile("griddepcontrol.wait;" ::: "memory");
   const int n16 = R * RB / 16, nc = gridDim.x / W, s = (rank + 1 + blockIdx.x / nc) % W, b = blockIdx.x % nc;
-  uint4* dst = (uint4*)(p.buf[s] + (size_t)rank * R * RB);
+  uint4* dst = (uint4*)(peer_mux4(p.buf, s) + (size_t)rank * R * RB);
+  unsigned* fl = peer_mux4(p.flag, s);
   const bool is_peer = (s != rank);
   int i = b * THR + threadIdx.x;
   const int st = nc * THR;
-  for (; i + 3 * st < n16; i += 4 * st) {
-    uint4 v0 = ld_cs_v4(src + i);
-    uint4 v1 = ld_cs_v4(src + i + st);
-    uint4 v2 = ld_cs_v4(src + i + 2 * st);
-    uint4 v3 = ld_cs_v4(src + i + 3 * st);
-    if (is_peer) {
+  if (is_peer) {
+    for (; i + 3 * st < n16; i += 4 * st) {
+      uint4 v0 = ld_cs_v4(src + i);
+      uint4 v1 = ld_cs_v4(src + i + st);
+      uint4 v2 = ld_cs_v4(src + i + 2 * st);
+      uint4 v3 = ld_cs_v4(src + i + 3 * st);
       st_wt_v4(dst + i, v0);
       st_wt_v4(dst + i + st, v1);
       st_wt_v4(dst + i + 2 * st, v2);
       st_wt_v4(dst + i + 3 * st, v3);
-    } else {
+    }
+    for (; i < n16; i += st) st_wt_v4(dst + i, ld_cs_v4(src + i));
+  } else {
+    for (; i + 3 * st < n16; i += 4 * st) {
+      uint4 v0 = ld_cs_v4(src + i);
+      uint4 v1 = ld_cs_v4(src + i + st);
+      uint4 v2 = ld_cs_v4(src + i + 2 * st);
+      uint4 v3 = ld_cs_v4(src + i + 3 * st);
       st_cs_v4(dst + i, v0);
       st_cs_v4(dst + i + st, v1);
       st_cs_v4(dst + i + 2 * st, v2);
       st_cs_v4(dst + i + 3 * st, v3);
     }
-  }
-  for (; i < n16; i += st) {
-    uint4 v = ld_cs_v4(src + i);
-    if (is_peer) st_wt_v4(dst + i, v);
-    else st_cs_v4(dst + i, v);
+    for (; i < n16; i += st) st_cs_v4(dst + i, ld_cs_v4(src + i));
   }
   fence_sys();
   __syncthreads();
-  if (threadIdx.x == 0) red_release_sys(p.flag[s], 1u);
+  if (threadIdx.x == 0) red_release_sys(fl, 1u);
 }
 
 // R8E: fused C128 router_top_pack3 (4 warps/CTA = 32 CTAs at R=128, zero SM contention!) + inline 64-B route_row peer push + single wait for both f and route_row (bit-exact; NO early launch_dependents!)
@@ -701,7 +710,7 @@ __global__ void __launch_bounds__(128) k_rtop_agw(const float* __restrict__ logi
 #pragma unroll
       for (int d = 1; d <= W; ++d) {
         const int s = (rank + d) % W;
-        unsigned* d2 = (unsigned*)(p2.buf[s] + ((size_t)rank * R + row) * 64);
+        unsigned* d2 = (unsigned*)(peer_mux4(p2.buf, s) + ((size_t)rank * R + row) * 64);
         if (s != rank) st_wt_u32(d2 + lane, word);
         else d2[lane] = word;
       }
@@ -723,7 +732,7 @@ __global__ void __launch_bounds__(128) k_rtop_agw(const float* __restrict__ logi
   if (warp == 0) {
     __threadfence();
     // Only the SINGLE last CTA per rank signals all 4 peers (4 NVLink atomics total!)
-    if (lane < W) red_release_sys(p2.flag[lane], 1u);
+    if (lane < W) red_release_sys(peer_mux4(p2.flag, lane), 1u);
     __syncwarp();
     if (lane == 0) {
       const unsigned ep = atomicAdd(rt_ep, 1u) + 1u;
@@ -1161,7 +1170,7 @@ void rtop_agw(torch::Tensor logits, torch::Tensor bias, double route_scale, torc
       "comm_c1 rtop_agw");
 }
 
-// R8E: fused embed gather + 4-way HC broadcast (+ optional int32 token copy for Engram), 100% bit-exact
+// R8E/R8F: fused embed gather + 4-way HC broadcast (+ optional int32 token copy), 3-way parallel ld.cs unroll (100% bit-exact)
 __global__ void __launch_bounds__(256) k_embed_hc4(const uint4* __restrict__ emb, const long long* __restrict__ tok,
                                                    uint4* __restrict__ res0, int* __restrict__ ids32, int R) {
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -1169,14 +1178,16 @@ __global__ void __launch_bounds__(256) k_embed_hc4(const uint4* __restrict__ emb
   const int r = blockIdx.x, t = threadIdx.x;
   const long long id = tok[r];
   if (ids32 && t == 0) ids32[r] = (int)id;
-  const uint4* src = emb + (size_t)id * PER8;
-  uint4* dst = res0 + (size_t)r * 4 * PER8;
-  for (int i = t; i < PER8; i += 256) {
-    const uint4 v = src[i];
-    dst[i] = v;
-    dst[PER8 + i] = v;
-    dst[2 * PER8 + i] = v;
-    dst[3 * PER8 + i] = v;
+  const uint4* src = emb + (size_t)id * PER8 + t;
+  uint4* dst = res0 + (size_t)r * 4 * PER8 + t;
+  const uint4 v0 = spc1::ld_cs_v4(src);
+  const uint4 v1 = spc1::ld_cs_v4(src + 256);
+  uint4 v2;
+  if (t < 128) v2 = spc1::ld_cs_v4(src + 512);
+  dst[0] = v0; dst[PER8] = v0; dst[2 * PER8] = v0; dst[3 * PER8] = v0;
+  dst[256] = v1; dst[PER8 + 256] = v1; dst[2 * PER8 + 256] = v1; dst[3 * PER8 + 256] = v1;
+  if (t < 128) {
+    dst[512] = v2; dst[PER8 + 512] = v2; dst[2 * PER8 + 512] = v2; dst[3 * PER8 + 512] = v2;
   }
 }
 
