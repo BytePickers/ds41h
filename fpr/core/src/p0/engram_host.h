@@ -19,7 +19,7 @@
 namespace fpr {
 namespace p0 {
 
-constexpr int EG_RING_W = 8;            // engram.py RING_W: rows per sequence written to the device ring per step
+constexpr int EG_RING_W = 16;           // engram.py RING_W: rows per sequence written to the device ring per step
 
 // EngramPhys._pk_off (int32 offsets into the packed per-step block) for its max_rows R / max_seqs S:
 // [ids R | row0 S | nrows S | start S | slot S | look 3S | counts 4]

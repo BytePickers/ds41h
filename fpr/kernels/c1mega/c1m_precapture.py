@@ -51,37 +51,39 @@ def precapture(eng, owners=None, kinds=("LA",), log=print) -> dict:
         res["failed"].append((None, f"adapter: {type(e).__name__}: {e}"))
         log(f"c1m_precapture: no adapter ({type(e).__name__}: {e})")
         return res
-    R = int(getattr(cm, "NRM", getattr(sys.modules.get(type(cm).__module__), "NRM", 4)))   # the C1 bucket (owner_of: R == NRM)
-    if R not in eng.bk:
-        res["skipped"].append((None, f"bucket {R} not created yet"))
-        log(f"c1m_precapture: bucket {R} not created yet: nothing captured")
-        return res
-    st = eng.bucket(R)
-    W = len(st)
+    adapters = [cm] + ([cm.wide] if getattr(cm, "wide", None) is not None else [])
     mem0 = [(torch.cuda.memory_allocated(d), torch.cuda.memory_reserved(d)) for d in eng.devs]
-    for o in (range(W) if owners is None else owners):
-        for kind in kinds:
-            lk = (R, kind, "M", int(o)) + tuple(eng._ab_key())
-            if lk in eng.graphs:
-                res["skipped"].append((lk, "already captured"))
-                continue
-            try:
-                eng._tag_mega(st, int(o))
-                cm._weights()
-                cm._buffers()
-                for k in range(len(cm.runs)):   # C1Mega.run's pack key (s["R"] is the bucket's R on every rank)
-                    key = (st[0]["R"], int(o), k, st[int(o)]["moe_out"].data_ptr())
-                    if key not in cm._packs:
-                        cm._packs[key] = cm._pack(st, int(o), k)
-                for d in eng.devs:
-                    torch.cuda.synchronize(d)
-                eng._capture_split(R, st, True, None, lkey=lk)
-                res["captured"].append(lk)
-            except Exception as e:  # noqa: BLE001
-                res["failed"].append((lk, f"{type(e).__name__}: {e}"))
-                log(f"c1m_precapture: {lk} FAILED ({type(e).__name__}: {e}); its first C1 step stays Python")
-            finally:
-                eng._tag_mega(st, None)
+    for ad in adapters:
+        R = int(getattr(ad, "NRM", getattr(sys.modules.get(type(ad).__module__), "NRM", 4)))   # the C1 bucket (owner_of: R == NRM)
+        if R not in eng.bk:
+            res["skipped"].append((None, f"bucket {R} not created yet"))
+            log(f"c1m_precapture: bucket {R} not created yet: nothing captured")
+            continue
+        st = eng.bucket(R)
+        W = len(st)
+        for o in (range(W) if owners is None else owners):
+            for kind in kinds:
+                lk = (R, kind, "M", int(o)) + tuple(eng._ab_key())
+                if lk in eng.graphs:
+                    res["skipped"].append((lk, "already captured"))
+                    continue
+                try:
+                    eng._tag_mega(st, int(o))
+                    cm._weights()
+                    ad._buffers()
+                    for k in range(len(ad.runs)):   # C1Mega.run's pack key (s["R"] is the bucket's R on every rank)
+                        key = (st[0]["R"], int(o), k, st[int(o)]["moe_out"].data_ptr())
+                        if key not in ad._packs:
+                            ad._packs[key] = ad._pack(st, int(o), k)
+                    for d in eng.devs:
+                        torch.cuda.synchronize(d)
+                    eng._capture_split(R, st, True, None, lkey=lk)
+                    res["captured"].append(lk)
+                except Exception as e:  # noqa: BLE001
+                    res["failed"].append((lk, f"{type(e).__name__}: {e}"))
+                    log(f"c1m_precapture: {lk} FAILED ({type(e).__name__}: {e}); its first C1 step stays Python")
+                finally:
+                    eng._tag_mega(st, None)
     res["s"] = time.perf_counter() - t0
     mem1 = [(torch.cuda.memory_allocated(d), torch.cuda.memory_reserved(d)) for d in eng.devs]
     res["mem_mb"] = [((a1 - a0) / 2**20, (r1 - r0) / 2**20) for (a0, r0), (a1, r1) in zip(mem0, mem1)]   # (allocated, reserved)

@@ -90,7 +90,7 @@ static_assert(X2T_TAILK >= 0 && X2T_TAIL0 + X2T_TAILK <= X2T_NGRAB, "x2r: the ta
 //    GEMM2 shared stages (after END) are streamed as today.
 // The ablation bits of a.mode are not supported here (mode 0 only).
     constexpr int HDR = STAGE - 16, C_X2G = 44;
-    static_assert(L_G2_H + NRM * 1216 <= HDR && L_G1_S + 32 * 32 <= HDR, "x2b stage header");
+    static_assert(L_G2_H + NRM * L_G2_HS <= HDR && L_G1_S + 2 * 512 <= HDR, "x2b stage header");
     constexpr int XSC_OFS = 2 * NCW * 2 * 32 * 4 * 4 + 64;           // x2d: after x2a's partial slots + mbarriers
     constexpr bool XSC = ATTX >= XSC_OFS + 5120 + NS * 8 && sizeof(S.red) >= 5120;   // scales [2][16][160] + headers [NS][2]
     // H shared GEMM1 halves (items g = c + 132 i < 72)
@@ -144,10 +144,17 @@ static_assert(X2T_TAILK >= 0 && X2T_TAIL0 + X2T_TAILK <= X2T_NGRAB, "x2r: the ta
       auto g2_stage = [&](int j) {   // h of slot j is complete (acquire seen)
         const int e = S.xid[j];
         asm volatile("fence.proxy.async.global;" ::: "memory");
+#ifdef C1M_W4A8
+        const uint32_t s = hslot(2, j, ncols * 288 + ncols * 18 + NR * L_G2_HS), b = sbase(s), fb = su32(&S.full[s]);
+        bulk(b, a.w2 + ((size_t)e * D + col0) * 288, ncols * 288, fb, pol);
+        bulk(b + L_G2_S, a.s2 + ((size_t)e * D + col0) * 18, ncols * 18, fb, pol);
+        bulk_nc(b + L_G2_H, reinterpret_cast<const uint8_t*>(a.himg) + (size_t)j * NRM * L_G2_HS, NR * L_G2_HS, fb);
+#else
         const uint32_t s = hslot(2, j, ncols * 288 + ncols * 18 + NR * 1216), b = sbase(s), fb = su32(&S.full[s]);
         bulk(b, a.w2 + ((size_t)e * D + col0) * 288, ncols * 288, fb, pol);
         bulk(b + L_G2_S, a.s2 + ((size_t)e * D + col0) * 18, ncols * 18, fb, pol);
         bulk_nc(b + L_G2_H, a.himg + (size_t)j * NRM * 608, NR * 1216, fb);
+#endif
         ++it;
       };
       auto g2_ready = [&]() {   // non-blocking: every expert (in order) whose h is complete
@@ -234,14 +241,13 @@ static_assert(X2T_TAILK >= 0 && X2T_TAIL0 + X2T_TAILK <= X2T_NGRAB, "x2r: the ta
           }
         }
       }
-      // x2t: the experts already complete (non-blocking: the x2y backlog), then the SHARED GEMM2 stages (bf16 w2, header 4,
-      // value 2 ti + hb: the same 2 stages per tile as below), then the blocking tail. The consumers compute the shared tiles
-      // while this CTA waits for the last experts' h, instead of after END.
-      const bool x2t_sh = B16(a, sw2_16, 3);
-      if (x2t_sh) {
-        g2_ready();
-        spin_ge(a.cnt + C_SH, SH_NU * ncall);   // (the 72 shared halves end in the phase's first microseconds)
-        asm volatile("fence.proxy.async.global;" ::: "memory");
+      // x2t: the experts already complete (non-blocking: the x2y backlog), then the SHARED GEMM2 stages (bf16 w2 header 4,
+      // OR fp8 w2 header 5), then the blocking tail. Consumers compute the shared tiles while this CTA waits for the last
+      // routed experts' h, instead of serializing after END.
+      g2_ready();
+      spin_ge(a.cnt + C_SH, SH_NU * ncall);   // (the 72 shared halves end in the phase's first microseconds)
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      if (B16(a, sw2_16, 3)) {
         for (int ti = 0; ti < nt; ++ti)
           for (int hb = 0; hb < 2; ++hb) {
             const uint32_t s = hslot(4, 2 * ti + hb, L_S2B_H + NR * IR * 2), b = sbase(s), fb = su32(&S.full[s]);
@@ -249,6 +255,15 @@ static_assert(X2T_TAILK >= 0 && X2T_TAIL0 + X2T_TAILK <= X2T_NGRAB, "x2r: the ta
             bulk_nc(b + L_S2B_H, a.hsh, NR * IR * 2, fb);
             ++it;
           }
+      } else {
+        for (int ti = 0; ti < nt; ++ti) {
+          const uint32_t s = hslot(5, ti, 16 * IR + 32 + NR * IR * 2 + SH_NU * NRM * 4), b = sbase(s), fb = su32(&S.full[s]);
+          bulk(b, a.sw2 + (size_t)(col0 + 16 * ti) * IR, 16 * IR, fb, pol);
+          bulk(b + L_S2_S, a.sw2_s + (size_t)((col0 + 16 * ti) / 32) * 32, 32, fb, pol);
+          bulk_nc(b + L_S2_HS, a.hsh, NR * IR * 2, fb);
+          bulk_nc(b + L_S2_HM, a.hmax, SH_NU * NRM * 4, fb);
+          ++it;
+        }
       }
       for (; g2n < nexp; ++g2n) {   // the rest of GEMM2 routed, in expert order (blocking)
         spin_ge(a.cnt + C_H + g2n, SH_NU * ncall);
@@ -257,25 +272,4 @@ static_assert(X2T_TAILK >= 0 && X2T_TAIL0 + X2T_TAILK <= X2T_NGRAB, "x2r: the ta
       hslot(3, 0, 0u);   // END
       ++it;
     }
-    // I GEMM2 shared: 2 K halves (x2t: the bf16 path already streamed them inside the routed phase)
-    if (!B16(a, sw2_16, 3)) {
-    spin_ge(a.cnt + C_SH, SH_NU * ncall);
-    asm volatile("fence.proxy.async.global;" ::: "memory");
-    }
-    for (int ti = 0; ti < nt && !B16(a, sw2_16, 3); ++ti) {   // one tile (16 rows x 576, whole K) per stage
-      if (B16(a, sw2_16, 3)) {   // the engine's bf16 w2: 2 stages per tile (k-blocks of 64 0..4, 5..8 + one
-        for (int hb = 0; hb < 2; ++hb) {   // out-of-bounds zero block), each with the hsh rows
-          const uint32_t s = slot(L_S2B_H + NR * IR * 2), b = sbase(s), fb = su32(&S.full[s]);
-          tma3d(b, a.tm + TM_SW2_16, 0, col0 + 16 * ti, 5 * hb, fb, pol);
-          bulk_nc(b + L_S2B_H, a.hsh, NR * IR * 2, fb);
-          ++it;
-        }
-        continue;
-      }
-      const uint32_t s = slot(16 * IR + 32 + NR * IR * 2 + SH_NU * NRM * 4), b = sbase(s), fb = su32(&S.full[s]);
-      bulk(b, a.sw2 + (size_t)(col0 + 16 * ti) * IR, 16 * IR, fb, pol);
-      bulk(b + L_S2_S, a.sw2_s + (size_t)((col0 + 16 * ti) / 32) * 32, 32, fb, pol);
-      bulk_nc(b + L_S2_HS, a.hsh, NR * IR * 2, fb);
-      bulk_nc(b + L_S2_HM, a.hmax, SH_NU * NRM * 4, fb);
-      ++it;
-    }
+    // I GEMM2 shared: both bf16 (header 4) and fp8 (header 5) already streamed inside the routed phase above!

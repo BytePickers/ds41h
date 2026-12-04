@@ -123,7 +123,7 @@ std::vector<int64_t> HsdPrep::tail_buckets(int64_t S_pad) const {
 Status HsdPrep::build(const std::vector<StepBatch>& B, const std::vector<std::vector<HsdState>>& states,
                       const std::vector<HsdBitmask>* bitmasks, HsdStep* cur, std::string* err) {
   *cur = HsdStep();
-  const int64_t k = c_.k, MS1 = c_.max_seqs + 1, MS = c_.max_seqs;
+  const int64_t MS1 = c_.max_seqs + 1, MS = c_.max_seqs;
   auto fail = [&](const std::string& m) { if (err) *err = m; return Status::BAD_ARG; };
   struct Per { std::vector<int64_t> sr, ss, first; bool all_rows; };
   std::vector<Per> per;
@@ -157,16 +157,29 @@ Status HsdPrep::build(const std::vector<StepBatch>& B, const std::vector<std::ve
   }
   const int nr = (int)B.size();
   int64_t mx_s = 1, mx_d = 1, mx_t = 1;
+  bool use_lane = false;
   for (int r = 0; r < nr; ++r) {
     cur->n_s.push_back((int64_t)per[r].sr.size());
     mx_s = std::max<int64_t>(mx_s, per[r].sr.size());
     mx_d = std::max<int64_t>(mx_d, per[r].first.size());
     cur->n_t.push_back((int64_t)B[r].tail_rows.size());
     mx_t = std::max<int64_t>(mx_t, B[r].tail_rows.size());
+    if (c_.lane_k > 0 && !per[r].first.empty()) {
+      const int64_t n_ = (int64_t)per[r].sr.size();
+      const int64_t nd_ = (int64_t)per[r].first.size();
+      for (int64_t j = 0; j < nd_; ++j) {
+        const int64_t c0 = (j + 1 < nd_ ? per[r].first[j + 1] : n_) - per[r].first[j];
+        if (c0 == c_.lane_k + 1) { use_lane = true; break; }
+      }
+    }
   }
+  const int64_t k = use_lane ? c_.lane_k : c_.k;
+  cur->use_lane = use_lane;
+  const auto& rb = (use_lane && !c_.lane_row_buckets.empty()) ? c_.lane_row_buckets : c_.row_buckets;
+  const auto& sb_ = (use_lane && !c_.lane_seq_buckets.empty()) ? c_.lane_seq_buckets : c_.seq_buckets;
   int64_t S_pad, D_pad, NT;
-  if (!bucket(mx_s, c_.row_buckets, &S_pad)) return fail(std::to_string(mx_s) + " exceeds the largest bucket");
-  if (!bucket(mx_d, c_.seq_buckets, &D_pad)) return fail(std::to_string(mx_d) + " exceeds the largest bucket");
+  if (!bucket(mx_s, rb, &S_pad)) return fail(std::to_string(mx_s) + " exceeds the largest bucket");
+  if (!bucket(mx_d, sb_, &D_pad)) return fail(std::to_string(mx_d) + " exceeds the largest bucket");
   if (!bucket(mx_t, tail_buckets(S_pad), &NT)) return fail(std::to_string(mx_t) + " exceeds the largest bucket");
   const int64_t T = W * S_pad, WD = W * D_pad;
   const int hi = hi_;

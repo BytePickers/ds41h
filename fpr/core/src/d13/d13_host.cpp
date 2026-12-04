@@ -42,13 +42,12 @@ std::string D13Host::async_ok(const std::vector<StepBatch>& b, const std::vector
   if (!cfg_.graphs) return "graphs off";
   int64_t mx = 0;
   const size_t nr = std::min(b.size(), cts.size());   // zip(batches, cts)
-  size_t total_seqs = 0;
   bool any_lane = false;
   for (size_t r = 0; r < nr; ++r) {
-    total_seqs += b[r].seqs.size();
-    if (cfg_.lane_k1 > 0 && b[r].n_rows == cfg_.lane_k1) any_lane = true;
+    if (cfg_.lane_k1 > 0 && !b[r].seqs.empty() && !cts[r].n_rows.empty() && cts[r].n_rows[0] == cfg_.lane_k1)
+      any_lane = true;
   }
-  const int64_t exp_k1 = (cfg_.lane_k1 > 0 && total_seqs == 1 && any_lane) ? cfg_.lane_k1 : cfg_.k1;
+  const int64_t exp_k1 = any_lane ? cfg_.lane_k1 : cfg_.k1;
   for (size_t r = 0; r < nr; ++r) {
     const StepBatch& sb = b[r];
     const CompactTables& ct = cts[r];
@@ -268,7 +267,7 @@ std::optional<OwnerSig> D13Host::owner_sig(int rank, const StepBatch& sb, const 
     if (ct.tokens[i] >= 0) return std::nullopt;
   OwnerSig sig;
   sig.n = n;
-  const int64_t exp_k1 = (cfg_.lane_k1 > 0 && sb.seqs.size() == 1 && n == cfg_.lane_k1) ? cfg_.lane_k1 : cfg_.k1;
+  const int64_t exp_k1 = (cfg_.lane_k1 > 0 && sb.seqs[0].n_rows == cfg_.lane_k1) ? cfg_.lane_k1 : cfg_.k1;
   for (size_t k = 0; k < sb.seqs.size(); ++k) {
     const SeqEntry& se = sb.seqs[k];
     if (se.kind != "decode" || se.n_rows != exp_k1) return std::nullopt;

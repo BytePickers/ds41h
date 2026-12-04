@@ -87,9 +87,11 @@ class Steady:
         prev, self.prev_sig = self.prev_sig, sig
         self.snap = None
         c = getattr(hsd, "cur", None)
+        lane_k1 = (self.d13.lane.k + 1) if getattr(self.d13, "lane", None) is not None else 0
+        ok_k1 = (K1, lane_k1) if lane_k1 else (K1,)
         ok = (prev == sig and c is not None and getattr(hsd, "prep", "1") != "0" and getattr(hsd, "pool", False)
               and not H.bm_step and not getattr(hsd, "bm_any", False) and not H.grammar
-              and all(se.kind == "decode" and se.n_rows == K1 for sb in batches for se in sb.seqs))
+              and all(se.kind == "decode" and se.n_rows in ok_k1 for sb in batches for se in sb.seqs))
         if not ok:
             self.stats["not_steady"] += 1
             return
@@ -165,7 +167,9 @@ def _live_methods():
         if H.bm_step or H.grammar or getattr(hsd, "bm_any", False) or getattr(hsd, "prep", "1") == "0" \
                 or not getattr(hsd, "pool", False) or not H.hsd_on or hsd.cur is None:
             return False
-        if not all(se.kind == "decode" and se.n_rows == K1 for sb in batches for se in sb.seqs):
+        lane_k1 = (self.d13.lane.k + 1) if getattr(self.d13, "lane", None) is not None else 0
+        ok_k1 = (K1, lane_k1) if lane_k1 else (K1,)
+        if not all(se.kind == "decode" and se.n_rows in ok_k1 for sb in batches for se in sb.seqs):
             return False
         if getattr(self.d13.E, "NANCHECK", False) or any(se.rid in H.structured for sb in batches for se in sb.seqs):
             return False
@@ -184,7 +188,8 @@ def _live_methods():
         n = c.n_req
         if self.res_h is None:
             pin = dict(pin_memory=True)
-            self.res_h = [[(torch.zeros(hsd.MR, dtype=torch.int32, **pin), torch.zeros(hsd.MR, hsd.k + 1, dtype=torch.int64, **pin))
+            smp_w = int(hsd.st[0].sampled.shape[1]) if hsd.st else (hsd.k + 1)
+            self.res_h = [[(torch.zeros(hsd.MR, dtype=torch.int32, **pin), torch.zeros(hsd.MR, smp_w, dtype=torch.int64, **pin))
                            for _ in range(W)] for _ in range(NRING)]
         old = self.res_owner[self.res_i]
         if old is not None and old._res is None:  # (never in vLLM's loop: a step is merged before the next dispatch)

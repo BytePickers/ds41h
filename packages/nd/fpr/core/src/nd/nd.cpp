@@ -137,8 +137,8 @@ Status pre_full(const PreFull& p, const StepBatch& sb, const CompactTables& ct, 
   // ---- H.idx.upload_d13(r, s, sb): valid / pslot / rs into pinned set d["up_i"], ONE copy into d["up_d"]
   {
     const int64_t rps = S > 0 ? n / S : 4;
-    if (S > 0 && ((rps != 4 && rps != 8) || n != rps * S)) {
-      if (err) *err = "nd: idx2f hook (D13): decode rows only (4 or 8 per sequence, sequence-contiguous)";
+    if (S > 0 && ((rps != 4 && rps != 8 && rps != 12 && rps != 16) || n != rps * S)) {
+      if (err) *err = "nd: idx2f hook (D13): decode rows only (4/8/12/16 per sequence, sequence-contiguous)";
       return Status::BAD_ARG;
     }
     const int64_t pps = rps / 4;

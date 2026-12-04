@@ -281,8 +281,7 @@ class D13:
             return "graphs off"
         lane = getattr(eng.hooks.hsd, "lane", None)
         lane_k1 = (lane.k + 1) if lane is not None else 0
-        total_seqs = sum(len(sb.seqs) for sb in batches)
-        use_lane = bool(lane_k1 and total_seqs == 1 and any(sb.n_rows == lane_k1 for sb in batches))
+        use_lane = bool(lane_k1 and any(sb.seqs and len(ct.n_rows) and int(ct.n_rows[0]) == lane_k1 for sb, ct in zip(batches, cts)))
         exp_k1 = lane_k1 if use_lane else K1
         mx = 0
         for sb, ct in zip(batches, cts):
@@ -358,8 +357,7 @@ class D13:
             else:
                 R = eng.bucket_of(max(n, 1))
             H = eng.hooks
-            use_lane = (self.lane is not None and sum(len(sb.seqs) for sb in batches) == 1
-                        and R == self.lane.k + 1)
+            use_lane = (self.lane is not None and any(sb.seqs and sb.seqs[0].n_rows == self.lane.k + 1 for sb in batches))
             use_hsd = self.lane if use_lane else self.hsd_main
             prev_hsd = H.hsd
             H.hsd = use_hsd
@@ -674,7 +672,7 @@ class D13:
             return None
         eng = self.eng
         lane_k1 = (self.lane.k + 1) if self.lane is not None else 0
-        exp_k1 = lane_k1 if (lane_k1 and len(sb.seqs) == 1 and n == lane_k1) else K1
+        exp_k1 = lane_k1 if (lane_k1 and sb.seqs[0].n_rows == lane_k1) else K1
         out = []
         for se in sb.seqs:
             if se.kind != "decode" or se.n_rows != exp_k1:

@@ -42,6 +42,12 @@ std::string D13Host::async_ok(const std::vector<StepBatch>& b, const std::vector
   if (!cfg_.graphs) return "graphs off";
   int64_t mx = 0;
   const size_t nr = std::min(b.size(), cts.size());   // zip(batches, cts)
+  bool any_lane = false;
+  for (size_t r = 0; r < nr; ++r) {
+    if (cfg_.lane_k1 > 0 && !b[r].seqs.empty() && !cts[r].n_rows.empty() && cts[r].n_rows[0] == cfg_.lane_k1)
+      any_lane = true;
+  }
+  const int64_t exp_k1 = any_lane ? cfg_.lane_k1 : cfg_.k1;
   for (size_t r = 0; r < nr; ++r) {
     const StepBatch& sb = b[r];
     const CompactTables& ct = cts[r];
@@ -55,12 +61,12 @@ std::string D13Host::async_ok(const std::vector<StepBatch>& b, const std::vector
     for (size_t i = 0; i < std::min(S, ct.forced.size()) && !bad; ++i) bad = ct.forced[i] != 0;
     for (size_t i = 0; i < std::min(S, ct.score.size()) && !bad; ++i) bad = ct.score[i] != 0;
     if (bad) return "prefill / forced / score rows";
-    for (size_t i = 0; i < std::min(S, ct.n_rows.size()) && !bad; ++i) bad = ct.n_rows[i] != cfg_.k1;
-    for (size_t i = 0; i < std::min(S, ct.row0.size()) && !bad; ++i) bad = ct.row0[i] != cfg_.k1 * (int64_t)i;
+    for (size_t i = 0; i < std::min(S, ct.n_rows.size()) && !bad; ++i) bad = ct.n_rows[i] != exp_k1;
+    for (size_t i = 0; i < std::min(S, ct.row0.size()) && !bad; ++i) bad = ct.row0[i] != exp_k1 * (int64_t)i;
     if (bad) return "decode layout";
     for (size_t i = 0; i < std::min(S, ct.start.size()); ++i) {   // zip(sb.seqs, ct.start[:S])
       const int64_t st = ct.start[i];
-      mx = std::max(mx, (st >= 0 ? st : sb.seqs[i].known + cfg_.k1) + cfg_.k1);
+      mx = std::max(mx, (st >= 0 ? st : sb.seqs[i].known + exp_k1) + exp_k1);
     }
   }
   if (mx > cfg_.graph_max_ctx) return "context beyond the decode graphs' indexer bound";
@@ -261,9 +267,10 @@ std::optional<OwnerSig> D13Host::owner_sig(int rank, const StepBatch& sb, const 
     if (ct.tokens[i] >= 0) return std::nullopt;
   OwnerSig sig;
   sig.n = n;
+  const int64_t exp_k1 = (cfg_.lane_k1 > 0 && sb.seqs[0].n_rows == cfg_.lane_k1) ? cfg_.lane_k1 : cfg_.k1;
   for (size_t k = 0; k < sb.seqs.size(); ++k) {
     const SeqEntry& se = sb.seqs[k];
-    if (se.kind != "decode" || se.n_rows != cfg_.k1) return std::nullopt;
+    if (se.kind != "decode" || se.n_rows != exp_k1) return std::nullopt;
     const PrevOf* p = nullptr;
     for (const auto& x : prev)
       if (x.rid == se.rid) { p = &x; break; }

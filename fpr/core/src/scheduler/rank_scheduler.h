@@ -40,6 +40,8 @@ struct SReq {                         // serve/scheduler.py Request (rid / promp
   int64_t n_preempt = 0, n_migrate = 0, inflight = 0, inflight_rows = 0;
   bool c1_wide_ok = true;
   double acc_ema = 0.85;
+  double succ_ema = 0.0, trial_ema = 0.0;
+  int64_t last_draft_k = 3;
   int64_t acc_steps = 0, narrow_streak = 0;
   int32_t pending_migrate_dst = -1;   // async hold-and-migrate: >=0 explicit dst, -2 any best dst, -1 none
   bool first_pending = false;
@@ -139,6 +141,12 @@ class RankScheduler : public IScheduler {
   bool adaptive_k = false;
   double adaptive_k_slope = 0.045;
   int64_t adaptive_k_probe = 32;
+  bool dyn_k = false;
+  int64_t dyn_k_max_rank_seqs = 40;
+  int64_t dyn_k_dwell = 8;
+  bool dyn_k_wide_ = true;
+  int64_t dyn_k_dwell_left_ = 0;
+  int64_t dyn_k_narrow_streak_ = 0;
 
   // helpers the replay uses too
   void pf_add(SReq* q);
@@ -149,6 +157,7 @@ class RankScheduler : public IScheduler {
   void rebuild_keys(SReq& q);         // after an out-of-band change of images / base hashes
   void setup_image_keys(SReq& q);
   void c1_widen(StepPlan& plan);
+  void dyn_k_select(StepPlan& plan);
 
  private:
   std::string error_;

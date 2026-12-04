@@ -168,6 +168,61 @@ __device__ __noinline__ void logits_tile(const IdxArgs& a, uint32_t kv, int sco,
   // the CTA's shared histograms, u16- / u8-packed)
   const float* sc = sptr<const float>(sco);   // (offsets: see soff)
   const float* sw = sptr<const float>(swo);
+  const int g = lane >> 2, t4 = lane & 3;
+  const float scale_kv_0 = sc[wq * 16 + g], scale_kv_1 = sc[wq * 16 + g + 8];
+  float ov0[4], ov1[4];
+#ifdef C1IDX_MMA
+  // Warp-level mma.sync.m16n8k32.e4m3 (bit-exact match to wgmma_m64n128k32_e4m3): avoids wgmma inside __noinline__
+  // callee so ptxas never emits C7510 WGMMA serialization on the caller k_layer's QGMMA MoE loops.
+  unsigned A[4][4];
+  const int rA0 = wq * 16 + g, rA1 = rA0 + 8;
+#pragma unroll
+  for (int k = 0; k < HD / 32; ++k) {
+    const uint32_t off0 = (((2 * k) ^ g) << 4) + 4 * t4;
+    const uint32_t off1 = (((2 * k + 1) ^ g) << 4) + 4 * t4;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(A[k][0]) : "r"(kv + rA0 * 128 + off0));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(A[k][1]) : "r"(kv + rA1 * 128 + off0));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(A[k][2]) : "r"(kv + rA0 * 128 + off1));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(A[k][3]) : "r"(kv + rA1 * 128 + off1));
+  }
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+    for (int hb = 0; hb < HEADS / 8; ++hb) {
+      float d[4] = {0.f, 0.f, 0.f, 0.f};
+      const int qrow = (r * (HEADS / 8) + hb) * 8 + g;
+#pragma unroll
+      for (int k = 0; k < HD / 32; ++k) {
+        const uint32_t off0 = (((2 * k) ^ g) << 4) + 4 * t4;
+        const uint32_t off1 = (((2 * k + 1) ^ g) << 4) + 4 * t4;
+        unsigned b0, b1;
+        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(b0) : "r"(qimg + qrow * 128 + off0));
+        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(b1) : "r"(qimg + qrow * 128 + off1));
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(A[k][0]), "r"(A[k][1]), "r"(A[k][2]), "r"(A[k][3]), "r"(b0), "r"(b1));
+      }
+      const float w_0 = sw[r * HEADS + hb * 8 + t4 * 2];
+      const float w_1 = sw[r * HEADS + hb * 8 + t4 * 2 + 1];
+      s0 += fmaxf(d[0], 0.f) * w_0;
+      s1 += fmaxf(d[1], 0.f) * w_1;
+      s2 += fmaxf(d[2], 0.f) * w_0;
+      s3 += fmaxf(d[3], 0.f) * w_1;
+    }
+    float v_0 = (s0 + s1) * scale_kv_0;
+    float v_1 = (s2 + s3) * scale_kv_1;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int offset = 1 << j;
+      v_0 += __shfl_xor_sync(0xffffffffu, v_0, offset);
+      v_1 += __shfl_xor_sync(0xffffffffu, v_1, offset);
+    }
+    ov0[r] = v_0, ov1[r] = v_1;
+  }
+#else
   float acc[64];
 #pragma unroll
   for (int i = 0; i < 64; ++i) wg_fence(acc[i]);
@@ -177,12 +232,9 @@ __device__ __noinline__ void logits_tile(const IdxArgs& a, uint32_t kv, int sco,
   wg_commit();
 #pragma unroll
   for (int i = 0; i < 64; ++i) wg_fence(acc[i]);
-  const int g = lane >> 2, t4 = lane & 3;
-  const float scale_kv_0 = sc[wq * 16 + g], scale_kv_1 = sc[wq * 16 + g + 8];
   wg_wait0();
 #pragma unroll
   for (int i = 0; i < 64; ++i) wg_fence(acc[i]);
-  float ov0[4], ov1[4];
 #pragma unroll
   for (int r = 0; r < 4; ++r) {   // (verbatim DeepGEMM / fcand8 epilogue, 4 rows per wgmma_m64n128k32)
     float weights[HEADS / 4];
@@ -206,6 +258,7 @@ __device__ __noinline__ void logits_tile(const IdxArgs& a, uint32_t kv, int sco,
     }
     ov0[r] = v_0, ov1[r] = v_1;
   }
+#endif
   // lane t4 stores row r0 + t4 (the quad's lanes hold the same reduced values). Dense: positions p0 = t0 + 16 wq + g, p1 =
   // p0 + 8, stored at the position. Compact (only_row = r, lanes r0 + t4 = r): the warp's candidate blocks start at positions
   // pb0 / pb1, stored at compact index t0 + 16 wq + g (+ 8): row r's candidate tile t0 / 64.

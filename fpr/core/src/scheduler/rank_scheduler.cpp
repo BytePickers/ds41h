@@ -99,6 +99,11 @@ RankScheduler::RankScheduler(const Geometry& g_, const CostParams& cost_, const 
   if (sl && *sl) adaptive_k_slope = std::atof(sl);
   const char* pr = std::getenv("FPR_ADAPTIVE_K_PROBE");
   if (pr && *pr) adaptive_k_probe = std::max<int64_t>(1, std::atoll(pr));
+  dyn_k = env_on("FPR_DYN_K", false);
+  const char* dms = std::getenv("FPR_DYN_K_MAX_RANK_SEQS");
+  if (dms && *dms) dyn_k_max_rank_seqs = std::max<int64_t>(1, std::atoll(dms));
+  const char* ddw = std::getenv("FPR_DYN_K_DWELL");
+  if (ddw && *ddw) dyn_k_dwell = std::max<int64_t>(0, std::atoll(ddw));
 }
 
 std::unique_ptr<IScheduler> make_scheduler(const Geometry& g, const CostParams& cost, const SchedConfig& cfg,
@@ -470,8 +475,12 @@ StepPlan RankScheduler::schedule(double now) {
   fill_prefill(plan, plan.loads, now);
   if (!error_.empty()) return plan;
 
-  // 5. FPR_C1_KMAX (+ optional FPR_ADAPTIVE_K): widen a single-sequence decode step to 1 + k_max rows
-  if (c1_n && plan.work.size() == 1 && plan.work[0].kind == "decode") c1_widen(plan);
+  // 5. FPR_DYN_K (all concurrencies C1-C256) or FPR_C1_KMAX (C1 only)
+  if (c1_n && dyn_k) {
+    dyn_k_select(plan);
+  } else if (c1_n && plan.work.size() == 1 && plan.work[0].kind == "decode") {
+    c1_widen(plan);
+  }
 
   if (!plan.work.empty()) {
     std::vector<CopyOp> t = kv_->tier_copies(plan.step);
@@ -1524,6 +1533,100 @@ void RankScheduler::c1_widen(StepPlan& plan) {
   stat("c1_wide") += 1;
 }
 
+void RankScheduler::dyn_k_select(StepPlan& plan) {
+  if (plan.work.empty()) return;
+  const int64_t K1 = k1(), n = c1_n;
+  std::vector<int64_t> rcnt(R(), 0);
+  bool pure_decode = true;
+  double sum_s = 0.0, sum_t = 0.0;
+  int64_t ready_n = 0;
+  for (const SeqWork& w : plan.work) {
+    auto it = reqs.find(w.rid);
+    if (it == reqs.end()) { pure_decode = false; break; }
+    const SReq& q = *it->second;
+    if (w.kind != "decode" || w.n != K1 || q.forced || !q.c1_wide_ok) { pure_decode = false; break; }
+    if (w.rank < 0 || w.rank >= R()) { pure_decode = false; break; }
+    rcnt[w.rank] += 1;
+    const int64_t before = cfg.async_mode ? (q.inflight_rows - w.n) : 0;
+    if (g.max_model_len - q.num_computed - before < n) { pure_decode = false; break; }
+    if (q.acc_steps >= 4 && q.trial_ema >= 1.0) {
+      sum_s += q.succ_ema;
+      sum_t += q.trial_ema;
+      ready_n += 1;
+    }
+  }
+  if (!pure_decode) {
+    return;
+  }
+  int64_t max_r = 0;
+  for (int64_t c : rcnt) max_r = std::max(max_r, c);
+  if (max_r > dyn_k_max_rank_seqs) {
+    // Hard seat-cap rule: C161-C256 stay at k=3 so all 256 seats run natively <= 320 rows/rank
+    dyn_k_wide_ = false;
+    dyn_k_dwell_left_ = 0;
+    stat("dyn_k_cap_narrow") += 1;
+    return;
+  }
+  const int64_t S_tot = (int64_t)plan.work.size();
+  const int64_t k_base = K1 - 1, k_wide = n - 1;
+  bool want_wide = true;
+  if (adaptive_k && ready_n > 0) {
+    const double p = std::min(std::max(sum_s / std::max(1.0, sum_t), 0.05), 0.99);
+    const double e_base = (1.0 - std::pow(p, (double)(k_base + 1))) / (1.0 - p);
+    const double e_wide = (1.0 - std::pow(p, (double)(k_wide + 1))) / (1.0 - p);
+    const double gain = e_wide / e_base;
+    // Measured step cost ratio k=7 vs k=3: C1 ~1.38 (8.63ms/6.25ms), C2-64 ~1.20, C65-160 ~1.25
+    const double cost_ratio = (S_tot == 1) ? 1.38 : (S_tot <= 64 ? 1.20 : 1.25);
+    if (dyn_k_dwell_left_ > 0) {
+      dyn_k_dwell_left_ -= 1;
+      want_wide = dyn_k_wide_;
+    } else if (dyn_k_wide_) {
+      if (gain < cost_ratio * 0.97) {
+        dyn_k_wide_ = false;
+        dyn_k_dwell_left_ = dyn_k_dwell;
+        dyn_k_narrow_streak_ = 0;
+      }
+      want_wide = dyn_k_wide_;
+    } else {
+      dyn_k_narrow_streak_ += 1;
+      if (gain > cost_ratio * 1.03 || dyn_k_narrow_streak_ >= adaptive_k_probe) {
+        dyn_k_wide_ = true;
+        dyn_k_dwell_left_ = dyn_k_dwell;
+        dyn_k_narrow_streak_ = 0;
+        if (gain <= cost_ratio * 1.03) stat("dyn_k_probe") += 1;
+      }
+      want_wide = dyn_k_wide_;
+    }
+  } else {
+    dyn_k_wide_ = true;
+    want_wide = true;
+  }
+  if (!want_wide) {
+    stat("dyn_k_narrow") += 1;
+    return;
+  }
+  // Allocate KV for widened rows across all scheduled requests (all-or-nothing)
+  for (const SeqWork& w : plan.work) {
+    SReq& q = *reqs.at(w.rid);
+    const int64_t before = cfg.async_mode ? (q.inflight_rows - w.n) : 0;
+    const int64_t end = q.num_computed + before + n;
+    const int64_t wend = end + g.draft_window_tokens + (n - K1);
+    if (!kv_->allocate(q.rid, q.num_computed, end, wend)) {
+      stat("dyn_k_kv_narrow") += 1;
+      return;
+    }
+  }
+  std::vector<RankLoad> new_loads(R());
+  for (SeqWork& w : plan.work) {
+    SReq& q = *reqs.at(w.rid);
+    w.n = n;
+    if (cfg.async_mode) q.inflight_rows += (n - K1);
+    new_loads[w.rank].add_decode(n, q.num_tokens());
+  }
+  plan.loads = std::move(new_loads);
+  stat("dyn_k_wide") += 1;
+}
+
 // ------------------------------------------------------------------------------------------------ results
 std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<std::pair<Rid, int32_t>>& accepted,
                                        double now) {
@@ -1556,6 +1659,12 @@ std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<s
       q.num_output += a;
       if (w.n > 1) {
         const int64_t k_used = w.n - 1;
+        const int64_t m = std::max<int64_t>(1, std::min<int64_t>(k_used, q.last_draft_k));
+        const int64_t succ = std::min<int64_t>(std::max<int64_t>(0, a - 1), m);
+        const int64_t trials = std::min<int64_t>(succ + 1, m);
+        q.succ_ema = 0.85 * q.succ_ema + (double)succ;
+        q.trial_ema = 0.85 * q.trial_ema + (double)trials;
+        q.last_draft_k = k_used;
         const double obs_p = (a >= w.n) ? 0.96 : std::min(0.95, std::max(0.0, (double)(a - 1) / (double)k_used));
         q.acc_ema = 0.75 * q.acc_ema + 0.25 * obs_p;
         q.acc_steps += 1;

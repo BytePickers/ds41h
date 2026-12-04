@@ -914,8 +914,9 @@ class HSD:
         if self._res[r] is None:
             if self._res_h is None:
                 pin = torch.cuda.is_available()
+                smp_w = int(self.st[0].sampled.shape[1]) if self.st else (self.k + 1)
                 self._res_h = [(torch.zeros(self.MR, dtype=torch.int32, pin_memory=pin),
-                                torch.zeros(self.MR, self.k + 1, dtype=torch.int64, pin_memory=pin)) for _ in range(W)]
+                                torch.zeros(self.MR, smp_w, dtype=torch.int64, pin_memory=pin)) for _ in range(W)]
             evs = []
             for r2 in range(W):
                 dv, st = self.devs[r2], self.st[r2]

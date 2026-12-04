@@ -79,7 +79,11 @@
         } else {
           for (int kc = 0; kc < 5; ++kc) {
             const uint32_t st = cwait();
+#ifdef C1M_W4A8
+            dense_chunk_e4m3<2>(acc, st, 8192, 16, st + L_SH1_S, 16, img, 2560 * hf + 512 * kc, NR, w, lane);
+#else
             dense_chunk<2>(acc, st, 8192, 16, st + L_SH1_S, 16, img, 2560 * hf + 512 * kc, NR, w, lane);
+#endif
             crel();
           }
         }
@@ -90,7 +94,11 @@
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
               const int row = 16 * ti + g + 8 * (i >> 1), n = 2 * t4 + (i & 1);
+#ifdef C1M_W4A8
+              if (n < NR) a.shp[((size_t)gq * 32 + row) * NRM + n] = acc[ti][i] * pow2i(6 - S.pv[n]);
+#else
               if (n < NR) a.shp[((size_t)gq * 32 + row) * NRM + n] = acc[ti][i] * pow2i(-S.pv[n]);
+#endif
             }
         cbar();
         if (tid == 0) {   // x2i: one acq_rel RMW (release: this CTA's shp rows, ordered by the cbar; acquire: the other half's)
@@ -159,10 +167,38 @@
         crel1();
         break;
       }
-      if (typ == 2) {   // GEMM2 routed, expert slot j: tiles of the CTA's columns rotated over the 16 warps
+      if (typ == 2) {   // GEMM2 routed, expert slot j: tiles of the CTA's columns rotated over the 10 warps
         const int j = val;
         for (int ti = 0; ti < nt; ++ti) {
           if ((j * nt + ti) % NCWX != wx) continue;
+#ifdef C1M_W4A8
+          float gacc[4] = {0.f, 0.f, 0.f, 0.f};
+          const int r0 = 16 * ti + g;
+#pragma unroll 3
+          for (int kp = 0; kp < 9; ++kp) {
+            unsigned short bgs, bhs;
+            asm volatile("ld.shared.u16 %0, [%1];" : "=h"(bgs) : "r"(st + L_G2_S + r0 * 18 + 2 * kp));
+            asm volatile("ld.shared.u16 %0, [%1];" : "=h"(bhs) : "r"(st + L_G2_S + (r0 + 8) * 18 + 2 * kp));
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+              const int kb = 2 * kp + q;
+              const unsigned wg = lds32(st + r0 * 288 + 16 * kb + 4 * t4), wh = lds32(st + (r0 + 8) * 288 + 16 * kb + 4 * t4);
+              const uint2 bv = lds64(st + L_G2_H + gc * L_G2_HS + 32 * kb + 8 * t4);
+              float t_[4] = {0.f, 0.f, 0.f, 0.f};
+              mma_e4m3(t_, fp4_lo_e4m3(wg), fp4_lo_e4m3(wh), fp4_hi_e4m3(wg), fp4_hi_e4m3(wh), bv.x, bv.y);
+              const float sg = __uint_as_float((((unsigned)bgs >> (8 * q)) & 0xffu) << 23);
+              const float sh = __uint_as_float((((unsigned)bhs >> (8 * q)) & 0xffu) << 23);
+              gacc[0] = fmaf(t_[0], sg, gacc[0]), gacc[1] = fmaf(t_[1], sg, gacc[1]);
+              gacc[2] = fmaf(t_[2], sh, gacc[2]), gacc[3] = fmaf(t_[3], sh, gacc[3]);
+            }
+          }
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int row = g + 8 * (i >> 1), n = 2 * t4 + (i & 1);
+            if (n < NR && S.xk[j][n] >= 0)
+              S.Ybf[n][S.xk[j][n]][16 * ti + row] = __float2bfloat16_rn(gacc[i] * (S.xw[j][n] * 16.f));
+          }
+#else
           float gacc[4] = {0.f, 0.f, 0.f, 0.f}, gacc2[4] = {0.f, 0.f, 0.f, 0.f};
           const int r0 = 16 * ti + g;
 #pragma unroll 3
@@ -187,6 +223,7 @@
             const int row = g + 8 * (i >> 1), n = 2 * t4 + (i & 1);
             if (n < NR && S.xk[j][n] >= 0) S.Ybf[n][S.xk[j][n]][16 * ti + row] = __float2bfloat16_rn((gacc[i] + gacc2[i]) * (1.f / 256.f));
           }
+#endif
         }
         crel1();
         continue;
@@ -210,12 +247,107 @@
         crel1();   // not this warp's tile (or half 1 seen by a non-owner)
         continue;
       }
+      if (typ == 5) {   // x2t: shared GEMM2 (fp8 w2) tile ti = val, overlapped with routed tail
+        const int ti = val;
+        if (wx == (ti + X2T_SHW0) % NCWX) {
+          const char* sb_ = ring + (st - ring_u);
+          int ph[2];
+#pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            const int n = 2 * t4 + q;
+            float m = 0.f;
+            if (n < NR)
+              for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(sb_ + L_S2_HM + (u * NRM + n) * 4));
+            ph[q] = p_of(m);
+          }
+          float m = 0.f;
+          if (g < NR)
+            for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(sb_ + L_S2_HM + (u * NRM + g) * 4));
+#ifdef C1M_W4A8
+          const float scg = pow2i(p_of(m) - 6);
+          float accs[4] = {0.f, 0.f, 0.f, 0.f};
+          for (int kb = 0; kb < 18; ++kb) {
+            uint2 bv = make_uint2(0u, 0u);
+            if (g < NR) bv = p8_e4m3(*(const uint4*)(sb_ + L_S2_HS + g * IR * 2 + (32 * kb + 8 * t4) * 2), scg);
+            const uint32_t ra = st + g * IR + kb * 32 + 8 * t4;
+            const uint2 wg = lds64(ra), wh = lds64(ra + 8 * IR);
+            const unsigned pg_ = __byte_perm(wg.x, wg.y, 0x6420), qg = __byte_perm(wg.x, wg.y, 0x7531);
+            const unsigned ph_ = __byte_perm(wh.x, wh.y, 0x6420), qh = __byte_perm(wh.x, wh.y, 0x7531);
+            float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_e4m3(tmp, pg_, ph_, qg, qh, bv.x, bv.y);
+            unsigned sbb;
+            asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sbb) : "r"(st + L_S2_S + kb));
+            const float sc = ue8m0(sbb);
+#pragma unroll
+            for (int i2 = 0; i2 < 4; ++i2) accs[i2] = fmaf(tmp[i2], sc, accs[i2]);
+          }
+#pragma unroll
+          for (int i2 = 0; i2 < 4; ++i2) {
+            const int row = g + 8 * (i2 >> 1), n = 2 * t4 + (i2 & 1);
+            if (n < NR) S.shbf[n][16 * ti + row] = __float2bfloat16_rn(accs[i2] * pow2i(6 - ph[i2 & 1]));
+          }
+#else
+          const float scg = pow2i(p_of(m));
+          float accs[4] = {0.f, 0.f, 0.f, 0.f};
+          for (int kb = 0; kb < 18; ++kb) {
+            uint4 bv = make_uint4(0u, 0u, 0u, 0u);
+            if (g < NR) bv = p8_f16(*(const uint4*)(sb_ + L_S2_HS + g * IR * 2 + (32 * kb + 8 * t4) * 2), scg);
+            const uint32_t ra = st + g * IR + kb * 32 + 8 * t4;
+            const uint2 wg = lds64(ra), wh = lds64(ra + 8 * IR);
+            const unsigned pg_ = __byte_perm(wg.x, wg.y, 0x6420), qg = __byte_perm(wg.x, wg.y, 0x7531);
+            const unsigned ph_ = __byte_perm(wh.x, wh.y, 0x6420), qh = __byte_perm(wh.x, wh.y, 0x7531);
+            unsigned g02, g46, h02, h46, g13, g57, h13, h57;
+            cvt_e4m3x4(pg_, g02, g46);
+            cvt_e4m3x4(ph_, h02, h46);
+            cvt_e4m3x4(qg, g13, g57);
+            cvt_e4m3x4(qh, h13, h57);
+            float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+            mma16816(tmp, g02, h02, g46, h46, bv.x, bv.y);
+            mma16816(tmp, g13, h13, g57, h57, bv.z, bv.w);
+            unsigned sbb;
+            asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sbb) : "r"(st + L_S2_S + kb));
+            const float sc = ue8m0(sbb);
+#pragma unroll
+            for (int i2 = 0; i2 < 4; ++i2) accs[i2] = fmaf(tmp[i2], sc, accs[i2]);
+          }
+#pragma unroll
+          for (int i2 = 0; i2 < 4; ++i2) {
+            const int row = g + 8 * (i2 >> 1), n = 2 * t4 + (i2 & 1);
+            if (n < NR) S.shbf[n][16 * ti + row] = __float2bfloat16_rn(accs[i2] * pow2i(-ph[i2 & 1]));
+          }
+#endif
+        }
+        crel1();
+        continue;
+      }
       // typ 1: routed GEMM1 unit q (slot j, 16 intermediates), chunk kc of 4 (1280 K of FP4 = 40 k32 blocks): warp wx
       // takes k32 blocks 4 wx .. 4 wx + 3 (scale bytes 40 kc + 4 wx .. + 3, one aligned word per row)
       const int q = val >> 3, kc = val & 7, j = q / SH_NU, i0 = 16 * (q % SH_NU);
       {
         unsigned sgw[2], shw[2];
         const uint32_t xb = (rcnt & 1) ? su32(S.red) : xs_u;   // x2j: item rcnt's scales, buffer rcnt & 1
+#ifdef C1M_W4A8
+#pragma unroll
+        for (int ti = 0; ti < 2; ++ti)
+          sgw[ti] = lds32(xb + ti * 2560 + g * 160 + 40 * kc + 4 * wx),
+          shw[ti] = lds32(xb + ti * 2560 + (g + 8) * 160 + 40 * kc + 4 * wx);
+#pragma unroll
+        for (int kq = 0; kq < 4; ++kq) {
+          const int kb = 4 * wx + kq;
+          const uint2 bv = lds64(img + gc * IMS + (1280 * kc + 32 * kb) * 2 + 16 * t4);
+#pragma unroll
+          for (int ti = 0; ti < 2; ++ti) {
+            const uint32_t ra = st + ti * 10240 + (kb >> 3) * 2048 + g * 128 + (((kb & 7) ^ g) << 4) + 4 * t4;
+            const unsigned wg = lds32(ra), wh = lds32(ra + 1024);
+            float t_[4] = {0.f, 0.f, 0.f, 0.f};
+            mma_e4m3(t_, fp4_lo_e4m3(wg), fp4_lo_e4m3(wh), fp4_hi_e4m3(wg), fp4_hi_e4m3(wh), bv.x, bv.y);
+            const float sg = __uint_as_float(((sgw[ti] >> (8 * kq)) & 0xffu) << 23);
+            const float sh = __uint_as_float(((shw[ti] >> (8 * kq)) & 0xffu) << 23);
+            acc[ti][0] = fmaf(t_[0], sg, acc[ti][0]), acc[ti][1] = fmaf(t_[1], sg, acc[ti][1]);
+            acc[ti][2] = fmaf(t_[2], sh, acc[ti][2]), acc[ti][3] = fmaf(t_[3], sh, acc[ti][3]);
+          }
+        }
+#else
 #pragma unroll
         for (int ti = 0; ti < 2; ++ti)
           sgw[ti] = bias4(lds32(xb + ti * 2560 + g * 160 + 40 * kc + 4 * wx)),
@@ -235,6 +367,7 @@
             mma16816(acc2[ti], f1[0], f1[1], f1[2], f1[3], bv.z, bv.w);
           }
         }
+#endif
       }
       crel1();
       if (kc != 3) continue;
@@ -271,14 +404,26 @@
           const int row = g + 8 * (i >> 1), n = 2 * t4 + (i & 1);
           if (n < NR) {
             float h = 0.f;
-            const float wt = S.xw[j][n];
             if (S.xk[j][n] >= 0) {
+#ifdef C1M_W4A8
+              const float iv = pow2i(12 - S.pv[n]);
+              const float gt = fminf(r[0][i] * iv, 10.f);
+              const float up = fminf(fmaxf(r[1][i] * iv, -10.f), 10.f);
+              h = gt / (1.f + expf(-gt)) * up * 4.f;
+#else
+              const float wt = S.xw[j][n];
               const float iv = pow2i(-S.pv[n]);
               const float gt = fminf(r[0][i] * iv, 10.f);
               const float up = fminf(fmaxf(r[1][i] * iv, -10.f), 10.f);
               h = gt / (1.f + expf(-gt)) * up * wt * 256.f;
+#endif
             }
+#ifdef C1M_W4A8
+            reinterpret_cast<uint8_t*>(a.himg)[((size_t)j * NRM + n) * L_G2_HS + p8pos(i0 + row)] =
+                (uint8_t)__nv_cvt_float_to_fp8(h, __NV_SATFINITE, __NV_E4M3);
+#else
             a.himg[((size_t)j * NRM + n) * 608 + p8pos(i0 + row)] = __float2half_rn(h);
+#endif
           }
         }
         __syncwarp();   // (x2i) the release RED is cumulative over the lanes' himg stores the warp barrier ordered
@@ -289,69 +434,5 @@
   C1M_XEXIT();
 #if C1M_XROLE == 0
   stamp(11);
-  // ---------------------------------------------------------------------------------------------- GEMM2 shared
-  // one tile (16 rows x 576, whole K) per stage; tile ti on warp ti % NCW; B = hsh x 2^p (f16, P8 order) built per k32 block
-  // (x2t: the bf16 path ran inside the routed loop, header 4; only the fp8 path is left here)
-  for (int ti = 0; ti < nt && !B16(a, sw2_16, 3); ++ti) {
-    if (B16(a, sw2_16, 3)) {   // the engine's bf16 w2: 2 stages per tile (k32 blocks 0..9, 10..17), B = hsh bf16
-      float acc[4] = {0.f, 0.f, 0.f, 0.f};
-      for (int hb = 0; hb < 2; ++hb) {
-        const uint32_t st = cwait();
-        if (w == ti % NCW) sh2_16(acc, st, 10 * hb, hb ? 8 : 10, NR, lane);
-        crel();
-      }
-      if (w == ti % NCW)
-#pragma unroll
-        for (int i2 = 0; i2 < 4; ++i2) {
-          const int row = g + 8 * (i2 >> 1), n = 2 * t4 + (i2 & 1);
-          if (n < NR) S.shbf[n][16 * ti + row] = __float2bfloat16_rn(acc[i2]);
-        }
-      continue;
-    }
-    const uint32_t st = cwait();
-    if (w == ti % NCW) {
-      const char* sb_ = ring + (st - ring_u);
-      int ph[2];
-#pragma unroll
-      for (int q = 0; q < 2; ++q) {
-        const int n = 2 * t4 + q;
-        float m = 0.f;
-        if (n < NR)
-          for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(sb_ + L_S2_HM + (u * NRM + n) * 4));
-        ph[q] = p_of(m);
-      }
-      float m = 0.f;
-      if (g < NR)
-        for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(sb_ + L_S2_HM + (u * NRM + g) * 4));
-      const float scg = pow2i(p_of(m));
-      float acc[4] = {0.f, 0.f, 0.f, 0.f};
-      for (int kb = 0; kb < 18; ++kb) {
-        uint4 bv = make_uint4(0u, 0u, 0u, 0u);
-        if (g < NR) bv = p8_f16(*(const uint4*)(sb_ + L_S2_HS + g * IR * 2 + (32 * kb + 8 * t4) * 2), scg);
-        const uint32_t ra = st + g * IR + kb * 32 + 8 * t4;
-        const uint2 wg = lds64(ra), wh = lds64(ra + 8 * IR);
-        const unsigned pg_ = __byte_perm(wg.x, wg.y, 0x6420), qg = __byte_perm(wg.x, wg.y, 0x7531);
-        const unsigned ph_ = __byte_perm(wh.x, wh.y, 0x6420), qh = __byte_perm(wh.x, wh.y, 0x7531);
-        unsigned g02, g46, h02, h46, g13, g57, h13, h57;
-        cvt_e4m3x4(pg_, g02, g46);
-        cvt_e4m3x4(ph_, h02, h46);
-        cvt_e4m3x4(qg, g13, g57);
-        cvt_e4m3x4(qh, h13, h57);
-        float tmp[4] = {0.f, 0.f, 0.f, 0.f};
-        mma16816(tmp, g02, h02, g46, h46, bv.x, bv.y);
-        mma16816(tmp, g13, h13, g57, h57, bv.z, bv.w);
-        unsigned sbb;
-        asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sbb) : "r"(st + L_S2_S + kb));
-        const float sc = ue8m0(sbb);
-#pragma unroll
-        for (int i2 = 0; i2 < 4; ++i2) acc[i2] = fmaf(tmp[i2], sc, acc[i2]);
-      }
-#pragma unroll
-      for (int i2 = 0; i2 < 4; ++i2) {
-        const int row = g + 8 * (i2 >> 1), n = 2 * t4 + (i2 & 1);
-        if (n < NR) S.shbf[n][16 * ti + row] = __float2bfloat16_rn(acc[i2] * pow2i(-ph[i2 & 1]));
-      }
-    }
-    crel();
-  }
+  // GEMM2 shared: both bf16 (header 4) and fp8 (header 5) ran inside the routed loop above.
 #endif

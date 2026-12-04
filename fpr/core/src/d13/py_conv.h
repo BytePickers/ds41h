@@ -168,6 +168,9 @@ inline HsdConfig hcfg_of(py::dict c) {
   h.max_seqs = py::cast<int64_t>(c["max_seqs"]);
   h.seq_buckets = py::cast<std::vector<int64_t>>(c["seq_buckets"]);
   h.row_buckets = py::cast<std::vector<int64_t>>(c["row_buckets"]);
+  h.lane_k = c.contains("lane_k") ? py::cast<int64_t>(c["lane_k"]) : 0;
+  if (c.contains("lane_seq_buckets")) h.lane_seq_buckets = py::cast<std::vector<int64_t>>(c["lane_seq_buckets"]);
+  if (c.contains("lane_row_buckets")) h.lane_row_buckets = py::cast<std::vector<int64_t>>(c["lane_row_buckets"]);
   h.nt_max = py::cast<int64_t>(c["nt_max"]);
   h.pool = py::cast<bool>(c["pool"]);
   h.window = py::cast<int64_t>(c["window"]);

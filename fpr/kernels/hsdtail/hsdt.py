@@ -93,8 +93,7 @@ def rtag_ext():
 
 
 _XG = None
-XG_SITES = {"g1": 4096, "g2": 4096, "g3": 4096, "d0": 4096, "d1": 4096, "d2": 4096,
-            "d3": 4096, "d4": 4096, "d5": 4096, "d6": 4096, "h": 16384, "hd": 16384}  # site: max words
+XG_SITES = {"g1": 4096, "g2": 4096, "g3": 4096, **{f"d{i}": 4096 for i in range(16)}, "h": 16384, "hd": 16384}  # site: max words
 
 
 def xg_ext():
@@ -568,7 +567,7 @@ class HSDT(HS.HSD):
                     with torch.cuda.device(dv):
                         self.dt.append(dict(part=torch.zeros(5 * 132 * 5, dtype=torch.float32, device=dv),
                                             bar=torch.zeros(1, dtype=torch.int64, device=dv),
-                                            xloc=torch.full((2 * 4 * 5 * 4 * 8,), -1, dtype=torch.int32,
+                                            xloc=torch.full((2 * 8 * 5 * 4 * 8,), -1, dtype=torch.int32,
                                                             device=dv).view(torch.float32),
                                             dbg=torch.zeros(132 * 16 if os.environ.get("HSDT_DTAIL_PROF") == "1" else 0,
                                                             dtype=torch.int64, device=dv)))
@@ -823,13 +822,21 @@ class HSDT(HS.HSD):
         if not hd_done:
             yield ("ag", "hd", d.b["hd"], [x[: n * k] for x in self.hd_all])
         dh = self.dhead[r]
-        if self.sw["dtail"] and n * k <= 12 and n <= 4 and k <= 4 and dh.mode == "e4m3":
+        if self.sw["dtail"] and dh.mode == "e4m3" and ((n * k <= 12 and n <= 4 and k <= 8) or (hd_done and k <= 8)):
             cur.wait_event(ev2)   # slot 0's bias and the draft noise (side stream)
             x_ = self.dt[r]
-            _DTAIL.dtail(self.hd_all[r][: n * k], dh.wq, dh.ws.view(-1), st.w2, st.w1, st.bias[:n], self.noise[r][:, :n],
-                         dm.idx, st.temp, st.cache, st.draft_tokens, st.token_logit, st.lse, st.max_reqs, st.start,
-                         dh.out[: n * k], x_["part"], x_["bar"], x_["xloc"], self.dt_peers, r, n, k, x_["dbg"], True,
-                         self._no_dslot[r], self._no_f32[r])
+            if hd_done and n * k > 12:
+                o0, q0 = owner, owner * Dp * k
+                _DTAIL.dtail(self.hd_all[r][q0:q0 + k], dh.wq, dh.ws.view(-1), st.w2, st.w1, st.bias[o0:o0 + 1],
+                             self.noise[r][:, o0:o0 + 1], dm.idx[o0:o0 + 1], st.temp, st.cache,
+                             st.draft_tokens[o0:o0 + 1], st.token_logit, st.lse, st.max_reqs, st.start,
+                             dh.out[q0:q0 + k], x_["part"], x_["bar"], x_["xloc"], self.dt_peers, r, 1, k, x_["dbg"], True,
+                             self._no_dslot[r], self._no_f32[r])
+            else:
+                _DTAIL.dtail(self.hd_all[r][: n * k], dh.wq, dh.ws.view(-1), st.w2, st.w1, st.bias[:n], self.noise[r][:, :n],
+                             dm.idx, st.temp, st.cache, st.draft_tokens, st.token_logit, st.lse, st.max_reqs, st.start,
+                             dh.out[: n * k], x_["part"], x_["bar"], x_["xloc"], self.dt_peers, r, n, k, x_["dbg"], True,
+                             self._no_dslot[r], self._no_f32[r])
             self._mark(r, "dtail")
             yield ("nop",)   # every rank's dtail launched before any rank issues more (its in-kernel exchange)
         else:

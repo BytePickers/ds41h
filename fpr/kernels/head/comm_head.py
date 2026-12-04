@@ -30,7 +30,7 @@ class PeerGather:
     zero-filled on the device's default stream, which can land AFTER a peer's release-add on the collective's stream
     (lost signal -> the waiter spins forever; inside a graph capture the fill would even be replayed every step)."""
 
-    SITES = ("h", "g1", "g2", "g3", "hd", "d0", "d1", "d2", "d3", "d4", "d5", "d6")
+    SITES = ("h", "g1", "g2", "g3", "hd", *(f"d{i}" for i in range(16)))
 
     def __init__(self, devices, ncta: dict | None = None, sites=SITES):
         self.devs = [torch.device(d) for d in devices]

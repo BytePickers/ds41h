@@ -41,8 +41,8 @@ constexpr int SD = 8;        // ue8m0 scales per record
 constexpr int D = 5120;      // hidden
 constexpr int HC = 4;        // hc copies
 constexpr int KVW = (HC + 1) * D;
-constexpr int RING = 16;     // token-history ring entries per state slot (power of two)
-constexpr int RING_W = 8;    // rows per sequence written to the ring per step (last <= 8)
+constexpr int RING = 32;     // token-history ring entries per state slot (power of two)
+constexpr int RING_W = 16;   // rows per sequence written to the ring per step (last <= 16)
 constexpr int DEAD_TOKEN = 129264;  // IMAGE_SENTINEL_BASE_ID (common/mm_preprocess.py:51): image-span tokens
 
 struct HashParams {
@@ -526,7 +526,7 @@ __global__ void __launch_bounds__(512) k_probe(const uint8_t* __restrict__ tab, 
   if (x == 0x9e3779b9u) sink[0] = x;
 }
 
-// engram.ring_copy: pair k's 128-B ring slot as 8 int4 words, one thread per word
+// engram.ring_copy: pair k's (RING*8)-B ring slot as (RING/2) int4 words, one thread per word
 #define FPR_ENGRAM_RING_COPY_MAX_K 64   // = engram_cabi.h's FPR_ENGRAM_RING_COPY_MAX (static_assert below)
 struct RingPairs {
   int s[FPR_ENGRAM_RING_COPY_MAX_K];
@@ -534,10 +534,11 @@ struct RingPairs {
 };
 __global__ void k_ring_copy(const int4* __restrict__ src, int4* __restrict__ dst, const __grid_constant__ RingPairs p,
                             int n) {
+  constexpr int NW = RING / 2;
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= 8 * n) return;
-  const int k = t >> 3, w = t & 7;
-  dst[(size_t)p.d[k] * 8 + w] = src[(size_t)p.s[k] * 8 + w];
+  if (t >= NW * n) return;
+  const int k = t / NW, w = t % NW;
+  dst[(size_t)p.d[k] * NW + w] = src[(size_t)p.s[k] * NW + w];
 }
 
 }  // namespace eg
@@ -981,7 +982,7 @@ int64_t host_unregister(int64_t ptr) { return static_cast<int64_t>(cudaHostUnreg
 // hash_setup / probe / host_register / host_unregister stay pybind only; "engram.hash_params" is a host-only copy.
 extern "C" {
 static_assert(FPR_ENGRAM_RING_COPY_MAX == FPR_ENGRAM_RING_COPY_MAX_K, "ring_copy pair capacity");
-static_assert(sizeof(int32_t) * 16 * 2 == 128, "ring slot = 16 (position, token) int32 pairs");
+static_assert(sizeof(int32_t) * eg::RING * 2 == eg::RING * 8, "ring slot = RING (position, token) int32 pairs");
 
 int ring_copy_core(const FprEngramRingCopyArgs* p) {   // C ABI "engram.ring_copy": EngramPhys.ring_copy x n
   try {
@@ -1012,7 +1013,7 @@ int ring_copy_core(const FprEngramRingCopyArgs* p) {   // C ABI "engram.ring_cop
         rp.s[k] = p->src_slot[k];
         rp.d[k] = p->dst_slot[k];
       }
-      eg::k_ring_copy<<<(8 * n + 255) / 256, 256, 0, st>>>(src, dst, rp, n);
+      eg::k_ring_copy<<<((eg::RING / 2) * n + 255) / 256, 256, 0, st>>>(src, dst, rp, n);
     } else {
       for (int k = 0; k < n; ++k) {
         rp.s[0] = p->src_slot[k];
@@ -1030,9 +1031,9 @@ int ring_copy_core(const FprEngramRingCopyArgs* p) {   // C ABI "engram.ring_cop
 void ring_copy(torch::Tensor src_ring, torch::Tensor dst_ring, std::vector<int64_t> src_slots, std::vector<int64_t> dst_slots) {
   const c10::cuda::CUDAGuard guard_(dst_ring.device());
   TORCH_CHECK(src_ring.is_cuda() && src_ring.dtype() == torch::kInt32 && src_ring.is_contiguous() && src_ring.dim() == 3 &&
-              src_ring.size(1) == 16 && src_ring.size(2) == 2, "src_ring int32 [n, 16, 2]");
+              src_ring.size(1) == eg::RING && src_ring.size(2) == 2, "src_ring int32 [n, RING, 2]");
   TORCH_CHECK(dst_ring.is_cuda() && dst_ring.dtype() == torch::kInt32 && dst_ring.is_contiguous() && dst_ring.dim() == 3 &&
-              dst_ring.size(1) == 16 && dst_ring.size(2) == 2, "dst_ring int32 [n, 16, 2]");
+              dst_ring.size(1) == eg::RING && dst_ring.size(2) == 2, "dst_ring int32 [n, RING, 2]");
   TORCH_CHECK(src_slots.size() == dst_slots.size(), "slot lists differ in length");
   FprEngramRingCopyArgs a{};
   a.c.stream = c10::cuda::getCurrentCUDAStream(dst_ring.device().index()).stream();

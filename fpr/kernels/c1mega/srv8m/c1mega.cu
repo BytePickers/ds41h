@@ -120,7 +120,11 @@ __device__ __forceinline__ unsigned xrc_of(int w) {
   return 1u + (unsigned)((NCWX - NCW) / NCW) + (w < (NCWX - NCW) % NCW ? 1u : 0u);
 }
 #ifndef C1M_STAGEF   // (tests: -DC1M_STAGEF=22528 = the NRM 6 ring's stage at NRM 4)
+#if defined(C1M_W4A8) || defined(C1M_QGMMA)
+#define C1M_STAGEF 20480
+#else
 #define C1M_STAGEF (C1M_NRM <= 4 ? 20480 : C1M_NRM == 5 ? 21504 : C1M_NRM == 6 ? 22528 : C1M_NRM == 7 ? 23552 : 24576)
+#endif
 #endif
 constexpr int NSMAX = 8, STAGE = C1M_STAGEF;   // multiple of 1024 (128B-swizzled TMA boxes)
 static_assert(STAGE % 1024 == 0 && STAGE >= 20480, "stage");
@@ -137,7 +141,10 @@ constexpr int STG_V = NRM * KVR * STG_R, STG_P = (STG_V + NRM * KVR + 15) & ~15,
 #else
                  STG_BYTES = STG_P + NRM * 8;
 #endif   // per CTA: stamps [0, 32), data-wait ns [32, 64), sync-wait ns [64, 96) at each stamp
-constexpr int AK = 32, ANCH = (KVR + AK - 1) / AK;  // FULL: attention key chunk, chunks per row
+#ifndef C1M_AK
+#define C1M_AK 32
+#endif
+constexpr int AK = C1M_AK, ANCH = (KVR + AK - 1) / AK;  // FULL: attention key chunk, chunks per row
 // counters (unsigned [C_N], monotonic; targets scale with the CTA's call index)
 enum { C_Z = 0, C_SS = 1, C_RT = 2, C_SH = 3, C_SSA = 4, C_MIXA = 5, C_QA = 6, C_QB = 7, C_SHT = 8, C_H = 48, C_O = C_H + MAXX,
        C_AT = C_O + 1, C_MIXF = C_AT + NRM, C_INS = C_MIXF + 1, C_MXA = C_INS + 1, C_MXG = 47, C_N = C_MXA + 1 };
@@ -149,7 +156,13 @@ constexpr int L_D_S = 16384;                            // dense 16 x 1024 fp8 t
 constexpr int L_QB_S = 16384;                           // q_b: 64 rows x 256 K (one box: [2 kblocks][64][128]) + 2 scale rows (96 B)
 constexpr int L_SH1_S = 16384;                          // shared GEMM1: gate 16 x 512 (4 boxes), up (4 boxes) at 8192, 2 x 16 B
 constexpr int L_G1_S = 16384;                           // routed GEMM1: gate / up boxes as L_SH1, scale boxes [16][32] x 2
+#ifdef C1M_QGMMA
+constexpr int L_G2_S = 48 * 288, L_G2_H = 14848, L_G2_HS = 576;   // 512B-aligned SW64 e4m3 himg: 9 slabs x 512 B = 4608 B
+#elif defined(C1M_W4A8)
+constexpr int L_G2_S = 48 * 288, L_G2_H = 14720, L_G2_HS = IR + 64;   // routed GEMM2: rows (288 B), scales, e4m3 h image (640 B/row)
+#else
 constexpr int L_G2_S = 48 * 288, L_G2_H = 14720, L_G2_HS = IR * 2 + 64;  // routed GEMM2: rows (288 B), scales, h image
+#endif
 constexpr int L_S2_S = 16 * IR, L_S2_HS = L_S2_S + 128, L_S2_HM = L_S2_HS + NRM * IR * 2;  // shared GEMM2, one tile per stage
 constexpr int L_S2B_H = 5 * 2048;   // shared GEMM2 from the engine's bf16 w2: [5 k-blocks of 64][16 rows][128 B], then hsh
 enum { TM_WOA = 0, TM_WOB, TM_WQKV, TM_WQB, TM_SW13, TM_W13, TM_S13, TM_FN32, TM_FN48, TM_AFN32, TM_AFN48, TM_WQKV16, TM_WOA16,
@@ -672,6 +685,86 @@ __device__ __forceinline__ int p8pos(int k) {  // position of physical k (within
   const int j = k & 7;
   return (k & ~7) + ((j & 1) << 2) + (j >> 1);
 }
+#if defined(C1M_W4A8) || defined(C1M_QGMMA)
+__device__ __forceinline__ void mma_e4m3(float* d, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// 8 bf16 (natural order k0..k7) x sc -> e4m3 in P8 order: .x = [k0 k2 k4 k6], .y = [k1 k3 k5 k7]
+__device__ __forceinline__ uint2 p8_e4m3(uint4 v, float sc) {
+  const unsigned u[4] = {v.x, v.y, v.z, v.w};
+  float f[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    f[2 * i] = __uint_as_float(u[i] << 16) * sc, f[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u) * sc;
+  const unsigned e02 = (unsigned)__nv_cvt_float2_to_fp8x2(make_float2(f[0], f[2]), __NV_SATFINITE, __NV_E4M3);
+  const unsigned e46 = (unsigned)__nv_cvt_float2_to_fp8x2(make_float2(f[4], f[6]), __NV_SATFINITE, __NV_E4M3);
+  const unsigned e13 = (unsigned)__nv_cvt_float2_to_fp8x2(make_float2(f[1], f[3]), __NV_SATFINITE, __NV_E4M3);
+  const unsigned e57 = (unsigned)__nv_cvt_float2_to_fp8x2(make_float2(f[5], f[7]), __NV_SATFINITE, __NV_E4M3);
+  return make_uint2(e02 | (e46 << 16), e13 | (e57 << 16));
+}
+#endif
+#ifdef C1M_QGMMA
+__device__ __forceinline__ unsigned sw64(int n, int b) {
+  return (n >> 3) * 512 + (n & 7) * 64 + ((((b >> 4) ^ (n >> 1)) & 3) << 4) + (b & 15);
+}
+__device__ __forceinline__ void wg_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wg_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void wg_wait() {
+  asm volatile("wgmma.wait_group.sync.aligned %0;\n" ::"n"(N) : "memory");
+}
+__device__ __forceinline__ void reg_fence4(float (&r)[4]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) asm volatile("" : "+f"(r[i])::"memory");
+}
+__device__ __forceinline__ void qgmma8_sw64(float (&d)[4], const unsigned (&a)[4], unsigned dlo) {
+  asm volatile("{\n.reg .b64 d;\n.reg .b32 h;\nmov.b32 h, 0x80000020;\nmov.b64 d, {%8, h};\n.reg .pred p;\nsetp.ne.u32 p, 0, 0;\n"
+               "wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 {%0, %1, %2, %3}, {%4, %5, %6, %7}, d, p, 1, 1;\n}\n"
+               : "=&f"(d[0]), "=&f"(d[1]), "=&f"(d[2]), "=&f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(dlo));
+}
+static __device__ __noinline__ void fimage_qgmma_fn(char* imgp, uint8_t* tmp, const int* pv, int NR, int tid) {
+  uint2 re[10];
+#pragma unroll
+  for (int iter = 0; iter < 10; ++iter) {
+    const int i = tid + 256 * iter;
+    const int n = i / 320, c8 = i % 320, k0 = 8 * c8;
+    uint2 e8 = make_uint2(0u, 0u);
+    if (n < NR) {
+      const uint4 v = *(const uint4*)(imgp + n * IMS + 16 * c8);
+      e8 = p8_e4m3(v, pow2i(pv[n] - 6));
+    }
+    const int sl = k0 >> 6, bo = (k0 & 32) + ((k0 & 31) >> 1);
+    *(uint32_t*)(tmp + sl * 512 + sw64(n, bo)) = e8.x;
+    *(uint32_t*)(tmp + sl * 512 + sw64(n, bo + 16)) = e8.y;
+  }
+#pragma unroll
+  for (int iter = 0; iter < 10; ++iter) {
+    const int i = tid + 256 * iter;
+    const int n = i / 320, c8 = 320 + (i % 320);
+    uint2 e8 = make_uint2(0u, 0u);
+    if (n < NR) {
+      const uint4 v = *(const uint4*)(imgp + n * IMS + 16 * c8);
+      e8 = p8_e4m3(v, pow2i(pv[n] - 6));
+    }
+    re[iter] = e8;
+  }
+  asm volatile("bar.sync 1, 256;" ::: "memory");
+  for (int j = tid; j < 20480 / 16; j += 256)
+    *(uint4*)(imgp + 16 * j) = *(const uint4*)(tmp + 16 * j);
+#pragma unroll
+  for (int iter = 0; iter < 10; ++iter) {
+    const int i = tid + 256 * iter;
+    const int n = i / 320, c8 = 320 + (i % 320), k0 = 8 * c8;
+    const int sl = k0 >> 6, bo = (k0 & 32) + ((k0 & 31) >> 1);
+    *(uint32_t*)(imgp + sl * 512 + sw64(n, bo)) = re[iter].x;
+    *(uint32_t*)(imgp + sl * 512 + sw64(n, bo + 16)) = re[iter].y;
+  }
+  asm volatile("bar.sync 1, 256;" ::: "memory");
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------ work partition
 // GEMM1 items (72 shared halves, then 36 per routed expert) are dealt round-robin starting at CTA 56: the 2-tile CTAs
@@ -741,6 +834,32 @@ __device__ __forceinline__ void dense_chunk(float (&acc)[NT16][4], uint32_t st, 
     }
   }
 }
+#ifdef C1M_W4A8
+template <int NT16>
+__device__ __forceinline__ void dense_chunk_e4m3(float (&acc)[NT16][4], uint32_t st, int TS, int nkb, uint32_t scl, int sstr,
+                                                 uint32_t img, int kofs, int NR, int w, int lane) {
+  const int g = lane >> 2, t = lane & 3;
+  for (int kb = w; kb < nkb; kb += NCW) {
+    uint2 bv = make_uint2(0u, 0u);
+    if (g < NR) bv = lds64(img + g * IMS + (kofs + kb * 32) * 2 + 16 * t);
+    const uint32_t off = (kb >> 2) * 2048 + g * 128 + (((((kb & 3) << 1) | (t >> 1)) ^ g) << 4) + ((t & 1) << 3);
+#pragma unroll
+    for (int ti = 0; ti < NT16; ++ti) {
+      const uint32_t ra = st + ti * TS + off;
+      const uint2 wg = lds64(ra), wh = lds64(ra + 1024);
+      const unsigned pg = __byte_perm(wg.x, wg.y, 0x6420), qg = __byte_perm(wg.x, wg.y, 0x7531);
+      const unsigned ph = __byte_perm(wh.x, wh.y, 0x6420), qh = __byte_perm(wh.x, wh.y, 0x7531);
+      float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+      mma_e4m3(tmp, pg, ph, qg, qh, bv.x, bv.y);
+      unsigned sb;
+      asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sb) : "r"(scl + ti * sstr + kb));
+      const float sc = ue8m0(sb);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[ti][i] = fmaf(tmp[i], sc, acc[ti][i]);
+    }
+  }
+}
+#endif
 
 #ifdef C1M_A8C
 // Per k32 block: the same e4m3 -> f16 cvt and f16 MMAs as dense_chunk
@@ -774,6 +893,32 @@ __device__ __forceinline__ void dense_chunk_s128(float (&acc)[NT16][4], uint32_t
     }
   }
 }
+#ifdef C1M_W4A8
+template <int NT16>
+__device__ __forceinline__ void dense_chunk_e4m3(float (&acc)[NT16][4], uint32_t st, int TS, int nkb, uint32_t scl, int sstr,
+                                                 uint32_t img, int kofs, int NR, int w, int lane) {
+  const int g = lane >> 2, t = lane & 3;
+  for (int kb = w; kb < nkb; kb += NCW) {
+    uint2 bv = make_uint2(0u, 0u);
+    if (g < NR) bv = lds64(img + g * IMS + (kofs + kb * 32) * 2 + 16 * t);
+    const uint32_t off = (kb >> 2) * 2048 + g * 128 + (((((kb & 3) << 1) | (t >> 1)) ^ g) << 4) + ((t & 1) << 3);
+#pragma unroll
+    for (int ti = 0; ti < NT16; ++ti) {
+      const uint32_t ra = st + ti * TS + off;
+      const uint2 wg = lds64(ra), wh = lds64(ra + 1024);
+      const unsigned pg = __byte_perm(wg.x, wg.y, 0x6420), qg = __byte_perm(wg.x, wg.y, 0x7531);
+      const unsigned ph = __byte_perm(wh.x, wh.y, 0x6420), qh = __byte_perm(wh.x, wh.y, 0x7531);
+      float tmp[4] = {0.f, 0.f, 0.f, 0.f};
+      mma_e4m3(tmp, pg, ph, qg, qh, bv.x, bv.y);
+      unsigned sb;
+      asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sb) : "r"(scl + ti * sstr + kb));
+      const float sc = ue8m0(sb);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[ti][i] = fmaf(tmp[i], sc, acc[ti][i]);
+    }
+  }
+}
+#endif
 #endif
 // f16 x 2 -> bf16 x 2 (exact for the activation images: bf16 values times a power of 2)
 __device__ __forceinline__ unsigned h2_bf2(unsigned h) {
@@ -2100,21 +2245,27 @@ if constexpr (HX) {
 #undef C1M_HOOK
 }
 
-#if defined(C1M_UNIT_EARLY) && defined(C1M_STF) && defined(C1M_OWNSTG) && !defined(C1M_ATT_FAST) && !defined(C1M_PDD)
+#if defined(C1M_UNIT_EARLY) && defined(C1M_STF) && defined(C1M_OWNSTG) && !defined(C1M_ATT_FAST)
     // lever (a)) a regular layer's mode-3 unit (CTA c < NR ANCH: its one unit u = c) prepares its keys
     // HERE, while the other CTAs finish q_b: the staged-push wait; its AK staged records (592 B: data + scales) by cp.async into
     // the attention scratch's q / sred region (free until the q chunks' cp.async after the C_QB wait); the validity bytes into
     // the softmax mask soff; then the unit loop's dequant statements on the same bytes (from SMEM) into the tile: bitwise. The
     // tile + scratch (the A image region) are this CTA's own and free once its q_b tiles are done (its C_QB arrival above);
-    // index / Engram layers (hxl: hook 4, the owner's pools) keep the old order.
-    static_assert(AK * STG_R <= 16 * 512 * 2 + 4 * 16 * AK * 4, "the staged records fit in the q + sred scratch");
-    const bool uearly = !hxl && AMODE(a) == 3 && c < NR * ANCH;
+    // index / Engram layers (hxl: hook 4, the owner's pools; and push_topk layers under C1M_PDD) keep the old order.
+    static_assert(AK * 512 * 2 + AK * STG_R + AK <= NRM * IMS + ATTX, "uearly: staged records + mask fit in imgp + ATTX");
+    const bool uearly = !hxl && AMODE(a) == 3 && c < NR * ANCH
+#ifdef C1M_PDD
+                        && !a.push_topk
+#endif
+        ;
     if (uearly) {
       bf16* sk = (bf16*)imgp;                 // (the attention block's tile pointers)
       bf16* sq = sk + AK * 512;
       float* sred = (float*)(sq + 16 * 512);
       bf16* sp = (bf16*)(sred + 4 * 16 * AK);
       long long* soff = (long long*)(sp + 16 * (AK + 8));
+      constexpr bool uok_tail = AK * STG_R > (16 * 512 * 2 + 4 * 16 * AK * 4);
+      uint8_t* const uok = reinterpret_cast<uint8_t*>(imgp + NRM * IMS + ATTX - AK);
       auto aswz = [](int row, int col) { return row * 512 + ((((col >> 3) ^ (row & 7))) << 3) + (col & 7); };
       if (tid == 0) {   // every push of this layer has landed (NCTA early + NR new-record pushes): the block's wait, moved
         const unsigned long long t0 = tim ? gtime() : 0ull;
@@ -2124,12 +2275,36 @@ if constexpr (HX) {
       cbar();
       const int n = c / ANCH, ch = c % ANCH;   // (mode 3: NHG 1)
       const uint8_t* b = a.stg[rank];
-      const uint8_t* rec0 = b + (long long)(n * KVR + ch * AK) * STG_R;
       const uint32_t stg_s = su32(sq);        // [AK][STG_R] staged records
-      for (int i = tid; i < AK * (STG_R / 16); i += CTH)
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(stg_s + 16 * i), "l"(rec0 + 16 * i) : "memory");
-      asm volatile("cp.async.commit_group;" ::: "memory");
-      if (tid < AK) soff[2 * tid] = __ldcg(b + STG_V + n * KVR + ch * AK + tid) != 0 ? 0 : -1;   // (the softmax's key mask)
+#ifdef C1M_PDD
+      if (S.umode && ch * AK >= WIN) {
+        constexpr int R16 = STG_R / 16;
+        for (int i = tid; i < AK * R16; i += CTH) {
+          const int k = i / R16, q16 = i % R16;
+          const unsigned short m = S.umap[k];
+          if (m != 0xffffu)
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(stg_s + 16 * i),
+                         "l"(b + (long long)m * STG_R + 16 * q16) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        if (tid < AK) {
+          const bool ok_ = S.umap[tid] != 0xffffu;
+          if constexpr (uok_tail) uok[tid] = ok_ ? 1u : 0u;
+          else soff[2 * tid] = ok_ ? 0 : -1;
+        }
+      } else
+#endif
+      {
+        const uint8_t* rec0 = b + (long long)(n * KVR + ch * AK) * STG_R;
+        for (int i = tid; i < AK * (STG_R / 16); i += CTH)
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(stg_s + 16 * i), "l"(rec0 + 16 * i) : "memory");
+        asm volatile("cp.async.commit_group;" ::: "memory");
+        if (tid < AK) {
+          const bool ok_ = __ldcg(b + STG_V + n * KVR + ch * AK + tid) != 0;
+          if constexpr (uok_tail) uok[tid] = ok_ ? 1u : 0u;
+          else soff[2 * tid] = ok_ ? 0 : -1;   // (the softmax's key mask)
+        }
+      }
       asm volatile("cp.async.wait_all;" ::: "memory");
       cbar();
       constexpr int NT = (AK * 36 + CTH - 1) / CTH;
@@ -2138,7 +2313,7 @@ if constexpr (HX) {
         const int i = tid + CTH * jq;
         if (i >= AK * 36) continue;
         const int k = i / 36, cc = i % 36;
-        const bool okv = soff[2 * k] >= 0;
+        const bool okv = uok_tail ? (uok[k] != 0) : (soff[2 * k] >= 0);
         const uint32_t rb = stg_s + k * STG_R;
         uint4 rawv;
         asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(rawv.x), "=r"(rawv.y), "=r"(rawv.z), "=r"(rawv.w)
@@ -2171,6 +2346,10 @@ if constexpr (HX) {
         }
       }
       cbar();   // (the staging is read: the q chunks' cp.async after the C_QB wait may overwrite it)
+      if constexpr (uok_tail) {
+        if (tid < AK) soff[2 * tid] = uok[tid] ? 0 : -1;
+        cbar();
+      }
     }
 #else
     constexpr bool uearly = false;
@@ -2222,11 +2401,12 @@ if constexpr (HX) {
     // push warp's order) to every GPU's staging (STG_M) and tells its push warp which records are first occurrences. The
     // units read their top-k keys through a per-CTA SMEM copy of their 32 map entries (umap), filled once per index layer,
     // so regular layers keep one round trip. Same bytes per key: bitwise.
-    static_assert(TKA > 0 && KVR % AK == 0 && NRM * ANCH <= NCTA && NRM * TKA <= 3072, "C1M_PDD: shapes");
+    static_assert(TKA > 0 && KVR % AK == 0 && NRM * ANCH <= NCTA && NRM * TKA <= 4096, "C1M_PDD: shapes");
     if constexpr (HX) {   // (phase layers only: cons_ix's instantiation; the regular layers' body stays as it was)
       const bool pdd_l = AMODE(a) == 3 && a.ix != nullptr && a.push_topk;
       if (pdd_l && rank == a.owner) {
-        constexpr int PHT = 4096, NE_ = NRM * TKA, PE = (NE_ + CTH - 1) / CTH;
+        constexpr int PHT = (NRM * TKA > 3072 ? 8192 : 4096), PHT_SH = (PHT == 8192 ? 19 : 20);
+        constexpr int NE_ = NRM * TKA, PE = (NE_ + CTH - 1) / CTH;
         unsigned* const hk = reinterpret_cast<unsigned*>(imgp);                    // [PHT] slot + 1 (0: empty)
         unsigned* const hv = hk + PHT;                                             // [PHT] smallest staging slot
         int* const hx = reinterpret_cast<int*>(hv + PHT);                          // [NRM * TKA] the rows' slots (-1: none)
@@ -2252,7 +2432,7 @@ if constexpr (HX) {
           const int ix = hx[e];
           if (ix < 0) continue;
           const unsigned key = (unsigned)ix + 1u, rk = (unsigned)((e / TKA) * KVR + WIN + e % TKA);
-          unsigned h = (key * 2654435761u) >> 20;
+          unsigned h = (key * 2654435761u) >> PHT_SH;
           while (true) {
             const unsigned old = atomicCAS(hk + h, 0u, key);
             if (old == 0u || old == key) {
@@ -2269,7 +2449,7 @@ if constexpr (HX) {
           unsigned short m = 0xffffu;
           if (ix >= 0) {
             const unsigned key = (unsigned)ix + 1u;
-            unsigned h = (key * 2654435761u) >> 20;
+            unsigned h = (key * 2654435761u) >> PHT_SH;
             while (hk[h] != key) h = (h + 1) & (PHT - 1);
             m = (unsigned short)hv[h];
           }
@@ -2304,6 +2484,8 @@ if constexpr (HX) {
     }
 #endif
     {
+      static_assert(AK * 512 * 2 + 16 * 512 * 2 + 4 * 16 * AK * 4 + 16 * (AK + 8) * 2 + 2 * AK * 8 + AK * 8 <= NRM * IMS + ATTX,
+                    "attention scratch fits in imgp + ATTX");
       bf16* sk = (bf16*)imgp;                 // [AK][512] swizzled keys
       bf16* sq = sk + AK * 512;               // [16][512] swizzled q
       float* sred = (float*)(sq + 16 * 512);  // [4 dim groups][16 heads][AK]
@@ -2419,76 +2601,79 @@ if constexpr (HX) {
           *(uint4*)&sq[aswz(h, 8 * cc)] = qv;
         }
         if (!stf) cbar();
-        if (!(uearly && u == c)) {  // keys: loads batched, then dequant (exact) into the swizzled tile
-          constexpr int NT = (AK * 36 + CTH - 1) / CTH;
-          uint4 raw[NT];
-          unsigned ev[NT];
-          bool okv[NT];
+        if (!(uearly && u == c)) {  // keys: loads batched in 32-key blocks (bounds stack even when AK=64), then dequant into swizzled tile
+          constexpr int AKB = AK < 32 ? AK : 32;
+          constexpr int NT = (AKB * 36 + CTH - 1) / CTH;
+          for (int kbase = 0; kbase < AK; kbase += AKB) {
+            uint4 raw[NT];
+            unsigned ev[NT];
+            bool okv[NT];
 #pragma unroll
-          for (int jq = 0; jq < NT; ++jq) {
-            const int i = tid + CTH * jq;
-            raw[jq] = make_uint4(0u, 0u, 0u, 0u), ev[jq] = 0, okv[jq] = false;
-            if (i < AK * 36) {
-              const int k = i / 36, cc = i % 36;
-              if (stf) {   // (C1M_STF) the slot, its scale bytes and its validity flag in the same round trip
-                const uint8_t* b = a.stg[rank];
+            for (int jq = 0; jq < NT; ++jq) {
+              const int i = tid + CTH * jq;
+              raw[jq] = make_uint4(0u, 0u, 0u, 0u), ev[jq] = 0, okv[jq] = false;
+              if (i < AKB * 36) {
+                const int k = kbase + i / 36, cc = i % 36;
+                if (stf) {   // (C1M_STF) the slot, its scale bytes and its validity flag in the same round trip
+                  const uint8_t* b = a.stg[rank];
 #ifdef C1M_PDD   // (deduplicated top-k: the key's record sits at its first occurrence's slot; validity from the map)
-                int sl_ = n * KVR + ch * AK + k;
-                if (S.umode && ch * AK + k >= WIN) {
-                  const unsigned short m = S.umap[k];
-                  okv[jq] = m != 0xffffu;
-                  if (okv[jq]) sl_ = m;
-                } else {
-                  okv[jq] = __ldcg(b + STG_V + sl_) != 0;
-                }
-                const long long d = (long long)sl_ * STG_R;
+                  int sl_ = n * KVR + ch * AK + k;
+                  if (S.umode && ch * AK + k >= WIN) {
+                    const unsigned short m = S.umap[k];
+                    okv[jq] = m != 0xffffu;
+                    if (okv[jq]) sl_ = m;
+                  } else {
+                    okv[jq] = __ldcg(b + STG_V + sl_) != 0;
+                  }
+                  const long long d = (long long)sl_ * STG_R;
 #else
-                const long long d = (long long)(n * KVR + ch * AK + k) * STG_R;
-                okv[jq] = __ldcg(b + STG_V + n * KVR + ch * AK + k) != 0;
+                  const long long d = (long long)(n * KVR + ch * AK + k) * STG_R;
+                  okv[jq] = __ldcg(b + STG_V + n * KVR + ch * AK + k) != 0;
 #endif
-                raw[jq] = cc < 28 ? __ldcg((const uint4*)(b + d) + cc) : __ldcg((const uint4*)(b + d + 448) + (cc - 28));
-                if (cc < 28) ev[jq] = __ldcg(b + d + 576 + (cc >> 2));
-              } else {
-                const long long d = soff[2 * k];
-                okv[jq] = d >= 0;
-                if (d >= 0) {
-                  const uint8_t* b = sbs[k];
                   raw[jq] = cc < 28 ? __ldcg((const uint4*)(b + d) + cc) : __ldcg((const uint4*)(b + d + 448) + (cc - 28));
-                  if (cc < 28) ev[jq] = __ldcg(b + soff[2 * k + 1] + (cc >> 2));
+                  if (cc < 28) ev[jq] = __ldcg(b + d + 576 + (cc >> 2));
+                } else {
+                  const long long d = soff[2 * k];
+                  okv[jq] = d >= 0;
+                  if (d >= 0) {
+                    const uint8_t* b = sbs[k];
+                    raw[jq] = cc < 28 ? __ldcg((const uint4*)(b + d) + cc) : __ldcg((const uint4*)(b + d + 448) + (cc - 28));
+                    if (cc < 28) ev[jq] = __ldcg(b + soff[2 * k + 1] + (cc >> 2));
+                  }
                 }
               }
             }
-          }
 #pragma unroll
-          for (int jq = 0; jq < NT; ++jq) {
-            const int i = tid + CTH * jq;
-            if (i >= AK * 36) continue;
-            const int k = i / 36, cc = i % 36;
-            if (stf && cc == 0) soff[2 * k] = okv[jq] ? 0 : -1;   // (C1M_STF: the softmax's key mask)
-            if (cc < 28) {
-              uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = lo;
-              if (okv[jq]) {
-                const unsigned e = ev[jq];
-                const float scl = e == 0 ? 5.877471754111438e-39f : __uint_as_float(e << 23);
-                const unsigned wv[4] = {raw[jq].x, raw[jq].y, raw[jq].z, raw[jq].w};
-                unsigned ob[8];
+            for (int jq = 0; jq < NT; ++jq) {
+              const int i = tid + CTH * jq;
+              if (i >= AKB * 36) continue;
+              const int k = kbase + i / 36, cc = i % 36;
+              if (stf && cc == 0) soff[2 * k] = okv[jq] ? 0 : -1;   // (C1M_STF: the softmax's key mask)
+              if (cc < 28) {
+                uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = lo;
+                if (okv[jq]) {
+                  const unsigned e = ev[jq];
+                  const float scl = e == 0 ? 5.877471754111438e-39f : __uint_as_float(e << 23);
+                  const unsigned wv[4] = {raw[jq].x, raw[jq].y, raw[jq].z, raw[jq].w};
+                  unsigned ob[8];
 #pragma unroll
-                for (int q4 = 0; q4 < 4; ++q4) {
-                  unsigned h0, h1;
-                  cvt_e4m3x4(wv[q4], h0, h1);
-                  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-                  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-                  ob[2 * q4] = (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f0.x * scl)) |
-                               ((unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f0.y * scl)) << 16);
-                  ob[2 * q4 + 1] = (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f1.x * scl)) |
-                                   ((unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f1.y * scl)) << 16);
+                  for (int q4 = 0; q4 < 4; ++q4) {
+                    unsigned h0, h1;
+                    cvt_e4m3x4(wv[q4], h0, h1);
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+                    ob[2 * q4] = (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f0.x * scl)) |
+                                 ((unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f0.y * scl)) << 16);
+                    ob[2 * q4 + 1] = (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f1.x * scl)) |
+                                     ((unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(f1.y * scl)) << 16);
+                  }
+                  lo = make_uint4(ob[0], ob[1], ob[2], ob[3]), hi = make_uint4(ob[4], ob[5], ob[6], ob[7]);
                 }
-                lo = make_uint4(ob[0], ob[1], ob[2], ob[3]), hi = make_uint4(ob[4], ob[5], ob[6], ob[7]);
+                *(uint4*)&sk[aswz(k, 16 * cc)] = lo;
+                *(uint4*)&sk[aswz(k, 16 * cc + 8)] = hi;
+              } else {
+                *(uint4*)&sk[aswz(k, 448 + 8 * (cc - 28))] = okv[jq] ? raw[jq] : make_uint4(0u, 0u, 0u, 0u);
               }
-              *(uint4*)&sk[aswz(k, 16 * cc)] = lo;
-              *(uint4*)&sk[aswz(k, 16 * cc + 8)] = hi;
-            } else {
-              *(uint4*)&sk[aswz(k, 448 + 8 * (cc - 28))] = okv[jq] ? raw[jq] : make_uint4(0u, 0u, 0u, 0u);
             }
           }
         }
@@ -2617,27 +2802,35 @@ if constexpr (HX) {
 #if !defined(C1M_TS) && !defined(C1M_PSTAMP)
         if (u == c) stamp(41);
 #endif   // (timeline: unit loads + dequant done)
-        {  // S partials: warp w = key half w >> 2 (16 keys), dims 128 (w & 3) ..
+        {  // S partials: warp w = key half w >> 2 (16 keys x NK32), dims 128 (w & 3) .. (reuses qa across NK32 key blocks)
+          static_assert(AK % 32 == 0, "S partials require AK multiple of 32");
+          constexpr int NK32 = AK / 32;
           const int kh = w >> 2, dg = w & 3;
-          float sv[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+          float sv[2 * NK32][4] = {};
 #pragma unroll
           for (int ks = 0; ks < 8; ++ks) {
             const int d0 = 128 * dg + 16 * ks;
-            uint32_t qa[4], kb[4];
+            uint32_t qa[4];
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                          : "=r"(qa[0]), "=r"(qa[1]), "=r"(qa[2]), "=r"(qa[3]) : "r"(su32(&sq[aswz(lane & 15, d0 + (lane >> 4) * 8)])));
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(kb[0]), "=r"(kb[1]), "=r"(kb[2]), "=r"(kb[3])
-                         : "r"(su32(&sk[aswz(16 * kh + (lane & 7) + ((lane >> 4) << 3), d0 + ((lane >> 3) & 1) * 8)])));
-            hmma_bf16(sv[0], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
-            hmma_bf16(sv[1], qa[0], qa[1], qa[2], qa[3], kb[2], kb[3]);
+#pragma unroll
+            for (int k32 = 0; k32 < NK32; ++k32) {
+              uint32_t kb[4];
+              asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                           : "=r"(kb[0]), "=r"(kb[1]), "=r"(kb[2]), "=r"(kb[3])
+                           : "r"(su32(&sk[aswz(32 * k32 + 16 * kh + (lane & 7) + ((lane >> 4) << 3), d0 + ((lane >> 3) & 1) * 8)])));
+              hmma_bf16(sv[2 * k32], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+              hmma_bf16(sv[2 * k32 + 1], qa[0], qa[1], qa[2], qa[3], kb[2], kb[3]);
+            }
           }
 #pragma unroll
-          for (int ntl = 0; ntl < 2; ++ntl) {
-            const int k0 = 16 * kh + 8 * ntl + 2 * t4;
-            sred[(dg * 16 + g) * AK + k0] = sv[ntl][0], sred[(dg * 16 + g) * AK + k0 + 1] = sv[ntl][1];
-            sred[(dg * 16 + g + 8) * AK + k0] = sv[ntl][2], sred[(dg * 16 + g + 8) * AK + k0 + 1] = sv[ntl][3];
-          }
+          for (int k32 = 0; k32 < NK32; ++k32)
+#pragma unroll
+            for (int ntl = 0; ntl < 2; ++ntl) {
+              const int k0 = 32 * k32 + 16 * kh + 8 * ntl + 2 * t4;
+              sred[(dg * 16 + g) * AK + k0] = sv[2 * k32 + ntl][0], sred[(dg * 16 + g) * AK + k0 + 1] = sv[2 * k32 + ntl][1];
+              sred[(dg * 16 + g + 8) * AK + k0] = sv[2 * k32 + ntl][2], sred[(dg * 16 + g + 8) * AK + k0 + 1] = sv[2 * k32 + ntl][3];
+            }
         }
         cbar();
 #if !defined(C1M_TS) && !defined(C1M_PSTAMP)
@@ -2742,23 +2935,19 @@ if constexpr (HX) {
         const float sink2 = __ldg(a.sink + (AMODE(a) == 1 ? 16 * hg : 16 * rank) + h) * 1.4426950408889634f;
 #endif
 #ifdef C1M_CML
-        // the units' partials as they land (Lamport, no C_AT wait), lean: pass 1 = m / l with the head's 16 lanes
-        // sharing the 20 units (lane j: units j and 16 + j), the max by a 16-lane butterfly (max over the same set: exact),
-        // each unit's weight on its lane (the same expression), den summed in unit order from shuffled operands; pass 2 = this
-        // thread's o partials, a0 / a1 summed in unit order with the shuffled weights. Every accumulator sees the same
-        // operands in the same order as the one-loop code below: bitwise
-        static_assert(ANCH > 16 && ANCH <= 32, "two units per lane of a head");
+        static_assert(ANCH >= 1 && ANCH <= 32, "C1M_CML: 1..32 units per head");
         const unsigned long long t0_ = (tim && tid == 0) ? gtime() : 0ull;
         const int j16 = tid & 15;
-        const bool hasB = j16 < ANCH - 16;
+        const bool hasA = ANCH <= 16 ? (j16 < ANCH) : true;
+        const bool hasB = ANCH > 16 && j16 < ANCH - 16;
         const float* const amA = a.aml + (size_t)(ub + j16) * 32 + h;
         const float* const amB = a.aml + (size_t)(ub + 16 + j16) * 32 + h;
-        float mA = ld_rlx_f(amA), lA = ld_rlx_f(amA + 16);
+        float mA = hasA ? ld_rlx_f(amA) : -INFINITY, lA = hasA ? ld_rlx_f(amA + 16) : 0.f;
         float mB = hasB ? ld_rlx_f(amB) : -INFINITY, lB = hasB ? ld_rlx_f(amB + 16) : 0.f;
-        while (__float_as_uint(mA) == CML_SENT || __float_as_uint(lA) == CML_SENT ||
+        while ((hasA && (__float_as_uint(mA) == CML_SENT || __float_as_uint(lA) == CML_SENT)) ||
                (hasB && (__float_as_uint(mB) == CML_SENT || __float_as_uint(lB) == CML_SENT))) {
-          if (__float_as_uint(mA) == CML_SENT) mA = ld_rlx_f(amA);
-          if (__float_as_uint(lA) == CML_SENT) lA = ld_rlx_f(amA + 16);
+          if (hasA && __float_as_uint(mA) == CML_SENT) mA = ld_rlx_f(amA);
+          if (hasA && __float_as_uint(lA) == CML_SENT) lA = ld_rlx_f(amA + 16);
           if (hasB && __float_as_uint(mB) == CML_SENT) mB = ld_rlx_f(amB);
           if (hasB && __float_as_uint(lB) == CML_SENT) lB = ld_rlx_f(amB + 16);
         }
@@ -2770,8 +2959,8 @@ if constexpr (HX) {
         float den = sink2 == -INFINITY ? 0.f : exp2f(sink2 - mt);
 #pragma unroll
         for (int cc = 0; cc < ANCH; ++cc) {
-          const float wc = __shfl_sync(~0u, cc < 16 ? wA : wB, cc & 15, 16);
-          const float lv = __shfl_sync(~0u, cc < 16 ? lA : lB, cc & 15, 16);
+          const float wc = __shfl_sync(~0u, (ANCH <= 16 || cc < 16) ? wA : wB, cc & 15, 16);
+          const float lv = __shfl_sync(~0u, (ANCH <= 16 || cc < 16) ? lA : lB, cc & 15, 16);
           den += wc * lv;
         }
         float a0 = 0.f, a1 = 0.f;
@@ -2797,7 +2986,7 @@ if constexpr (HX) {
           }
 #pragma unroll
           for (int cc = 0; cc < ANCH; ++cc) {
-            const float wc = __shfl_sync(~0u, cc < 16 ? wA : wB, cc & 15, 16);
+            const float wc = __shfl_sync(~0u, (ANCH <= 16 || cc < 16) ? wA : wB, cc & 15, 16);
             a0 += wc * ov[cc].x, a1 += wc * ov[cc].y;
           }
           // this thread is each of these apart elements' only reader: the sentinel back for the next layer's units
@@ -3044,7 +3233,20 @@ if constexpr (HX) {
       for (int i = tid; i < NR * 1024; i += CTH)
         *((uint4*)(a.ogl[rank] + (size_t)par * NRM * 8192) + i) = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
   {
-    {   // z -> f16 x 2^p image: NR x 256 chunks, thread tid: rows of chunk tid (loads first)
+    if (B16(a, wob16, 2) || B16(a, wob8, 6)) {   // bf16 wo_b (or exact in-register dequant): stream directly to imgp (no v[NRM]/mx[NRM] stack)
+#pragma unroll
+      for (int n = 0; n < NRM; ++n) {
+        if (n < NR) {
+#ifdef C1M_ZL
+          uint4 u = ld_rlx_v4((const uint4*)(a.z + (size_t)(par * NRM + n) * 2048) + tid);
+          while (has_s16(u)) u = ld_rlx_v4((const uint4*)(a.z + (size_t)(par * NRM + n) * 2048) + tid);
+#else
+          const uint4 u = __ldcg((const uint4*)(a.z + (size_t)n * 2048) + tid);
+#endif
+          *(uint4*)(imgp + n * IMS + 16 * tid) = u;
+        }
+      }
+    } else {   // z -> f16 x 2^p image: NR x 256 chunks, thread tid: rows of chunk tid (loads first)
       uint4 v[NRM];
       float mx[NRM] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -3058,18 +3260,12 @@ if constexpr (HX) {
 #else
       for (int n = 0; n < NRM; ++n) v[n] = n < NR ? __ldcg((const uint4*)(a.z + (size_t)n * 2048) + tid) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-      if (B16(a, wob16, 2) || B16(a, wob8, 6)) {   // bf16 wo_b (srv8x: or its exact in-register dequant): the natural bf16 image
 #pragma unroll
-        for (int n = 0; n < NRM; ++n)
-          if (n < NR) *(uint4*)(imgp + n * IMS + 16 * tid) = v[n];
-      } else {
+      for (int n = 0; n < NRM; ++n) mx[n] = bmax8(v[n]);
+      rowp(mx);
 #pragma unroll
-        for (int n = 0; n < NRM; ++n) mx[n] = bmax8(v[n]);
-        rowp(mx);
-#pragma unroll
-        for (int n = 0; n < NRM; ++n)
-          if (n < NR) *(uint4*)(imgp + n * IMS + 16 * tid) = p8_f16(v[n], pow2i(S.pv[n]));
-      }
+      for (int n = 0; n < NRM; ++n)
+        if (n < NR) *(uint4*)(imgp + n * IMS + 16 * tid) = p8_f16(v[n], pow2i(S.pv[n]));
     }
     cbar();
 #define C1M_DPART 1
@@ -3309,55 +3505,54 @@ if constexpr (HX) {
 #define C1M_RT_STORE(n_, ei_, x_) (a.rtp[(n_) * NE + (ei_)] = (x_))
 #endif
 #if defined(C1S_RT1T)
-  // the CTA's 3 router rows in ONE pass, split by TOKEN row: warps 4g .. 4g + 3 take rows n = 2g, 2g + 1
-  // of all three experts (c, c + 128 in the first stage, c + 256 in the second). Per (expert, row) thread lt = tid & 127
-  // sums the same chunks q = lt, lt + 128, .. with the same FMA order, warp 4g + j covers the same lanes lt = 32 j .. as warp
-  // 4r + j did, its butterfly and the 4-warp sum ((w0 + w1) + w2) + w3 are the old ones: BITWISE, with half the shared
-  // loads (3 gate + 2 image chunks per q instead of 1 + 4, twice) and one barrier round instead of two
-  static_assert(NE == 3 * NWK && NRM == 4 && NCW == 8, "C1S_RT1T: 3 router rows per worker CTA, 4 rows, 8 warps");
+  // the CTA's 3 router rows in ONE pass, split by TOKEN row: warps 4g .. 4g + 3 take rows n = RTG*g .. RTG*g + RTG - 1
+  // of all three experts (c, c + 128 in the first stage, c + 256 in the second). Generalized to any even NRM (4, 6, 8);
+  // bitwise at NRM = 4.
+  static_assert(NE == 3 * NWK && (NRM % 2) == 0 && NCW == 8, "C1S_RT1T: 3 router rows per worker CTA, even NRM, 8 warps");
   if (c < NWK) {
+    constexpr int RTG = NRM / 2;
     const uint32_t st0 = cwait(), st1 = cwait1();
-    const int gq = w >> 2, lt = tid & 127, n0 = 2 * gq;
-    float acc[3][2] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};
+    const int gq = w >> 2, lt = tid & 127, n0 = RTG * gq;
+    float acc[3][RTG] = {};
     if (n0 < NR) {
-      const bool two = n0 + 1 < NR;
       for (int q = lt; q < D / 8; q += 128) {
         const uint4 w0 = lds128(st0 + 16 * q), w1 = lds128(st0 + D * 2 + 16 * q), w2 = lds128(st1 + 16 * q);
-        const uint4 f0 = lds128(img + n0 * IMS + 16 * q);
-        const uint4 f1 = two ? lds128(img + (n0 + 1) * IMS + 16 * q) : make_uint4(0u, 0u, 0u, 0u);
         const unsigned wu[3][4] = {{w0.x, w0.y, w0.z, w0.w}, {w1.x, w1.y, w1.z, w1.w}, {w2.x, w2.y, w2.z, w2.w}};
-        const unsigned fu[2][4] = {{f0.x, f0.y, f0.z, f0.w}, {f1.x, f1.y, f1.z, f1.w}};
 #pragma unroll
-        for (int r = 0; r < 3; ++r)
+        for (int t = 0; t < RTG; ++t) {
+          if (n0 + t >= NR) break;
+          const uint4 ft = lds128(img + (n0 + t) * IMS + 16 * q);
+          const unsigned fu[4] = {ft.x, ft.y, ft.z, ft.w};
 #pragma unroll
-          for (int t = 0; t < 2; ++t)
+          for (int r = 0; r < 3; ++r)
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-              acc[r][t] = fmaf(__uint_as_float(wu[r][k] << 16), __uint_as_float(fu[t][k] << 16), acc[r][t]);
-              acc[r][t] = fmaf(__uint_as_float(wu[r][k] & 0xffff0000u), __uint_as_float(fu[t][k] & 0xffff0000u), acc[r][t]);
+              acc[r][t] = fmaf(__uint_as_float(wu[r][k] << 16), __uint_as_float(fu[k] << 16), acc[r][t]);
+              acc[r][t] = fmaf(__uint_as_float(wu[r][k] & 0xffff0000u), __uint_as_float(fu[k] & 0xffff0000u), acc[r][t]);
             }
+        }
       }
     }
 #pragma unroll
     for (int r = 0; r < 3; ++r)
 #pragma unroll
-      for (int t = 0; t < 2; ++t) {
+      for (int t = 0; t < RTG; ++t) {
         float m = acc[r][t];
 #pragma unroll
         for (int o = 16; o; o >>= 1) m += __shfl_xor_sync(~0u, m, o);
         if (lane == 0) {
-          if (r < 2) S.wmax[w][2 * r + t] = m;
-          else S.rt2[w >> 1][2 * (w & 1) + t] = m;
+          if (r < 2) S.wmax[w][RTG * r + t] = m;
+          else S.rt2[w & 3][n0 + t] = m;
         }
       }
     cbar();
     if (tid < 3 * NR) {
-      const int r = tid / NR, n = tid % NR, g2 = n >> 1, t = n & 1;
+      const int r = tid / NR, n = tid % NR, g2 = n / RTG, t = n % RTG;
       float pw[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int ww = 4 * g2 + j;
-        pw[j] = r < 2 ? S.wmax[ww][2 * r + t] : S.rt2[ww >> 1][2 * (ww & 1) + t];
+        pw[j] = r < 2 ? S.wmax[ww][RTG * r + t] : S.rt2[j][n];
       }
       const float x = ((pw[0] + pw[1]) + pw[2]) + pw[3];
       C1M_RT_STORE(n, c + r * NWK, x);
@@ -3494,13 +3689,24 @@ if constexpr (HX) {
     stamp(21);
   }
 #endif
-  // f image: natural bf16 -> f16 x 2^p in P8 order (in place)
+  // f image: natural bf16 -> f16 x 2^p (or skipped here when C1M_QGMMA converts into SW64 after top-6)
   auto fimage = [&]() {
+#ifdef C1M_QGMMA
+    // C1M_QGMMA converts bf16 imgp -> SW64 e4m3 right after top-6 using ATTX as scratch
+#elif defined(C1M_W4A8)
+    for (int i = tid; i < NR * 640; i += CTH) {
+      const int n = i / 640, c8 = i % 640;
+      uint4* q = (uint4*)(imgp + n * IMS + 16 * c8);
+      const uint2 e8 = p8_e4m3(*q, pow2i(S.pv[n] - 6));
+      *(uint2*)q = e8;
+    }
+#else
     for (int i = tid; i < NR * 640; i += CTH) {
       const int n = i / 640, c8 = i % 640;
       uint4* q = (uint4*)(imgp + n * IMS + 16 * c8);
       *q = p8_f16(*q, pow2i(S.pv[n]));
     }
+#endif
   };
 #if !(defined(C1M_FIMG) && defined(C1M_RTL))
   fimage();
@@ -3996,7 +4202,11 @@ template <bool FULL>
 #ifndef C1M_REGCAP_THREADS
 #define C1M_REGCAP_THREADS THR   // (tests: a larger value caps the registers as that block size would, at THR threads)
 #endif
+#ifdef C1M_NO_LB
+__global__ void k_layer(const Args* __restrict__ al, const int nly) {
+#else
 __global__ void __launch_bounds__(C1M_REGCAP_THREADS, 1) k_layer(const Args* __restrict__ al, const int nly) {
+#endif
   static_assert(!FULL || NCW == 8, "FULL: 8 consumer warps (256 threads)");
   constexpr int NS = LayCfg<FULL>::NS, ATTX = LayCfg<FULL>::ATTX;
   extern __shared__ __align__(1024) char smem[];
@@ -4471,11 +4681,16 @@ torch::Tensor maps3(torch::Tensor woa, torch::Tensor wob, torch::Tensor wqkv, to
                 sw2_16.scalar_type() == torch::kBFloat16, "sw2_16");
     enc(m + TM_SW2_16, U16, sw2_16.data_ptr(), {64, 5120, 9}, {1152, 128}, {64, 16, 5}, true);
   }
+#ifdef C1M_QGMMA
+  enc(m + TM_W13, U8, w13.data_ptr(), {128, 576, 20, 768}, {2560, 128, 576ull * 2560}, {128, 32, 2, 2}, true);
+  enc(m + TM_S13, U8, s13.data_ptr(), {160, 576, 768}, {160, 576ull * 160}, {16, 32, 2}, false);
+#else
 #ifndef C1M_W13KB
 #define C1M_W13KB 4
 #endif
   enc(m + TM_W13, U8, w13.data_ptr(), {128, 576, 20, 768}, {2560, 128, 576ull * 2560}, {128, 16, C1M_W13KB, 2}, true);
   enc(m + TM_S13, U8, s13.data_ptr(), {160, 576, 768}, {160, 576ull * 160}, {32, 16, 2}, false);
+#endif
   // C1M_FN_FRAG2: the engine's mhcf prep_f fragments [160][16][3][32][2] fp32 as {192, s2, half, h, ch} (s = 4h + 2 half + s2)
   for (auto pr : {std::make_pair(&fn, (int)TM_FN32), std::make_pair(&afn, (int)TM_AFN32)}) {
     const torch::Tensor& f = *pr.first;
@@ -4905,4 +5120,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("patch_rks", &patch_rks);
   m.def("patch_idd", &patch_idd);
   m.def("cnt_n", &cnt_n);
+  m.def("wqkv_f8bf", []() -> bool {
+#ifdef C1M_WQKV_F8BF
+    return true;
+#else
+    return false;
+#endif
+  });
 }

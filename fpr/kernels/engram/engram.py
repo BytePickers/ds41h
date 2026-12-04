@@ -47,7 +47,7 @@ MODEL = os.environ.get("ENGRAM_MODEL", os.path.join(os.environ.get("DS41H_HOME",
 LAYERS = (1, 14)
 NC, DIM, D, HC = 24, 256, 5120, 4
 KVW = (HC + 1) * D
-RING, RING_W = 16, 8
+RING, RING_W = 32, 16
 DEAD_TOKEN = 129264
 PACKED_STRIDE = 272
 FL = ["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a", "--expt-relaxed-constexpr", "-lineinfo"]

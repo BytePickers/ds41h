@@ -3235,7 +3235,10 @@ class Engine:
         steps (e0_prepare: hash + gathers, the same per-layer events; the wkv runs in the launch's layer 0), else None."""
         if not (C1_MEGA and self._mega_on(s)):
             return None
-        ix = getattr(self.c1m(), "ix", None)
+        cm = self.c1m()
+        if getattr(cm, "wide", None) is not None and s["R"] == getattr(cm, "WIDE_NRM", 0):
+            cm = cm.wide
+        ix = getattr(cm, "ix", None)
         return ix if ix is not None and getattr(ix, "e0_on", False) else None
 
     def _mega_on(self, s: dict) -> bool:
@@ -5108,9 +5111,10 @@ class Hooks:
                 # ENG_HSDT_MOD (C1 tail, default "hsdt"): the HSDT module, e.g. hsdt_c1d (+ c1d's per-owner graph-H variant)
                 HSDT_ = importlib.import_module(os.environ.get("ENG_HSDT_MOD", "hsdt"))
                 HSDcls = HSDT_.HSDT
+            dyn_k_ = os.environ.get("FPR_DYN_K", "0") == "1"
             self.hsd = HSDcls(eng.devs, eng.reader, eng.mcfg, window_pools=None, max_seqs=self.hsd_slots, k=spec_k,
                                 draft_head=cfg.draft_head, mode="peer",
-                                seq_buckets=tuple(b // rps for b in cfg.buckets if b != C1_K1L),   # (default buckets: HSD's own default; FPR_C1_KMAX: the C1 bucket runs on the lane)
+                                seq_buckets=tuple(b // rps for b in cfg.buckets if (dyn_k_ or b != C1_K1L)),   # (default buckets: HSD's own default; FPR_C1_KMAX: the C1 bucket runs on the lane unless FPR_DYN_K shares it)
                                 # tail rows of a mixed step reach the whole bucket (score rows run 21..39 on every
                                 # row; 2,048 / 3,579 seen, > 1,536): size HSD's context rows for it
                                 max_tail_rows=max(max(cfg.buckets), 1536,
@@ -5155,14 +5159,17 @@ class Hooks:
         if self.engram is not None:
             assert pools[0].n_state <= self.engram[0].ring.shape[0], "Engram ring rows < state pool slots"
         if self.hsd is not None:
-            h = self.hsd
-            for r, d in enumerate(h.ranks0):
-                d.page_stride = WINDOW_PAGE_BYTES
-                d.cache = [pools[r].window_base(40 + i) for i in range(3)]
-                d.k_cache = [pools[r].window_view(40 + i) for i in range(3)]
-            for (r, _), d in h.drk.items():
-                d.page_stride, d.cache, d.k_cache = h.ranks0[r].page_stride, h.ranks0[r].cache, h.ranks0[r].k_cache
-            h.pool = True
+            if hasattr(self.hsd, "bind_pools"):
+                self.hsd.bind_pools(pools)
+            else:
+                h = self.hsd
+                for r, d in enumerate(h.ranks0):
+                    d.page_stride = WINDOW_PAGE_BYTES
+                    d.cache = [pools[r].window_base(40 + i) for i in range(3)]
+                    d.k_cache = [pools[r].window_view(40 + i) for i in range(3)]
+                for (r, _), d in h.drk.items():
+                    d.page_stride, d.cache, d.k_cache = h.ranks0[r].page_stride, h.ranks0[r].cache, h.ranks0[r].k_cache
+                h.pool = True
 
     # -- request lifecycle (serve D11) --------------------------------------------------------------------------------
     def on_ctx(self, ctx, sampling_state=None, lookback=None) -> None:

@@ -51,6 +51,9 @@ struct Cfg {            // config_json (the engine's D13 / HSD / HSDT settings, 
   // the bucket rows R. Needs FPR's d13 step 1 (Python captures (Rk, "LA")) and the worker's Rk ensure; else refused as v3.30
   bool long_async = false;
   int64_t c1_nrm = 4;
+  int64_t c1_wide_nrm = 0;      // optional wide-k C1 mega NRM (DualC1Mega, e.g. 8 alongside c1_nrm=4)
+  bool lane_c1d = false;        // wide-k lane c1d enabled (hsdt_c1k)
+  int64_t lane_c1d_smax = 0;    // wide-k lane c1d SMAX (e.g. 8 for k=7)
   int64_t mixed_max_rows = 0;   // (v3.4) the largest mixed bucket R (A / T): nd's own mixed upload staging (0 = none)
   // ND-2: the extensions' C tables (dlopen of the engine's own builds)
   // what native decode cannot do (gate head, NANCHECK, VROWS -> async_ok refuses), D13's ERR_EVERY / RES_OWNER

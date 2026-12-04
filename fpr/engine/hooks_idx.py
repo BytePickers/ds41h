@@ -712,8 +712,8 @@ class Idx2f:
         n = sb.n_rows
         S = len(sb.seqs)
         rps = n // S if S else 4
-        assert rps in (4, 8) and n == rps * S and all(se.kind == "decode" and se.n_rows == rps and se.row0 == rps * b for b, se in enumerate(sb.seqs)), \
-            f"idx2f hook: decode rows only (4 or 8 per sequence, sequence-contiguous; got n={n}, S={S})"
+        assert rps in (4, 8, 12, 16) and n == rps * S and all(se.kind == "decode" and se.n_rows == rps and se.row0 == rps * b for b, se in enumerate(sb.seqs)), \
+            f"idx2f hook: decode rows only (4/8/12/16 per sequence, sequence-contiguous; got n={n}, S={S})"
         pps = rps // 4
         d["dev_bt"] = tab is not None and self.apply_deltas(r, tab)
         cap = d.get("dev_bt_captured")
@@ -771,8 +771,8 @@ class Idx2f:
         n = sb.n_rows
         S = len(sb.seqs)
         rps = n // S if S else 4
-        assert rps in (4, 8) and n == rps * S and all(se.kind == "decode" and se.n_rows == rps and se.row0 == rps * b for b, se in enumerate(sb.seqs)), \
-            f"idx2f hook: decode rows only (4 or 8 per sequence, sequence-contiguous; got n={n}, S={S})"
+        assert rps in (4, 8, 12, 16) and n == rps * S and all(se.kind == "decode" and se.n_rows == rps and se.row0 == rps * b for b, se in enumerate(sb.seqs)), \
+            f"idx2f hook: decode rows only (4/8/12/16 per sequence, sequence-contiguous; got n={n}, S={S})"
         pps = rps // 4
         if d["up_h"] is None:
             nbytes = d["up_d"].numel()
@@ -873,7 +873,7 @@ class Idx2f:
         n = sb.n_rows
         S = len(sb.seqs)
         rps = n // S if S else 4
-        assert rps in (4, 8) and n == rps * S, f"idx2f hook (D13): decode rows only (4 or 8 per sequence; got n={n}, S={S})"
+        assert rps in (4, 8, 12, 16) and n == rps * S, f"idx2f hook (D13): decode rows only (4/8/12/16 per sequence; got n={n}, S={S})"
         pps = rps // 4
         assert "up_d" in d, "D13 needs upload_v2 buckets (EngineConfig.upload_v2)"
         if d["up_h"] is None:

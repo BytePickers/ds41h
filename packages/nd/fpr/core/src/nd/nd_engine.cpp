@@ -93,6 +93,9 @@ Status Engine::init(const FprEngineHandover* h, RunPython run_python, std::strin
     cfg_.c1d = b("c1d", false); cfg_.c1d_smax = i("c1d_smax", 0); cfg_.c1_mega = b("c1_mega", false);
     cfg_.c1_runs = b("c1_runs", false); cfg_.c1_ab = b("c1_ab", false); cfg_.c1_e0 = b("c1_e0", false);   // (v3.22)
     cfg_.c1_nrm = i("c1_nrm", 4);
+    cfg_.c1_wide_nrm = i("c1_wide_nrm", 0);
+    cfg_.lane_c1d = b("lane_c1d", false);
+    cfg_.lane_c1d_smax = i("lane_c1d_smax", 0);
     cfg_.head_bm = b("head_bm", false);
     cfg_.peer_map = b("peer_map", false);
     cfg_.decode_copies = b("decode_copies", false);   // (v3.27, P4: an older exporter = refused as before)
@@ -100,7 +103,7 @@ Status Engine::init(const FprEngineHandover* h, RunPython run_python, std::strin
     cfg_.mixed_max_rows = i("mixed_max_rows", 0);
     if (const jmin::J* x = c.get("buckets")) for (const auto& e : x->a) cfg_.buckets.push_back(e.integer());
     cfg_.d13.graphs = b("graphs", true); cfg_.d13.largest_bucket = i("largest_bucket", 320);
-    cfg_.d13.graph_max_ctx = i("graph_max_ctx", 0); cfg_.d13.k1 = cfg_.k1; cfg_.d13.delta_cap = cfg_.delta_cap;
+    cfg_.d13.graph_max_ctx = i("graph_max_ctx", 0); cfg_.d13.k1 = cfg_.k1; cfg_.d13.lane_k1 = i("lane_k1", 0); cfg_.d13.delta_cap = cfg_.delta_cap;
     cfg_.lng.graph_max_ctx = cfg_.d13.graph_max_ctx;   // (v3.30) long-context decode: engine.step's long-variant rule
     cfg_.lng.k1 = cfg_.k1;
     if (const jmin::J* x = c.get("long_level_ctx")) for (const auto& e : x->a) cfg_.lng.level_ctx.push_back(e.integer());
@@ -115,6 +118,9 @@ Status Engine::init(const FprEngineHandover* h, RunPython run_python, std::strin
     cfg_.hsd.pool = b("hsd_pool", true); cfg_.hsd.window = i("hsd_window", 128); cfg_.hsd.ring = i("hsd_ring", 0);
     if (const jmin::J* x = c.get("hsd_seq_buckets")) for (const auto& e : x->a) cfg_.hsd.seq_buckets.push_back(e.integer());
     if (const jmin::J* x = c.get("hsd_row_buckets")) for (const auto& e : x->a) cfg_.hsd.row_buckets.push_back(e.integer());
+    cfg_.hsd.lane_k = i("lane_k", 0);
+    if (const jmin::J* x = c.get("lane_seq_buckets")) for (const auto& e : x->a) cfg_.hsd.lane_seq_buckets.push_back(e.integer());
+    if (const jmin::J* x = c.get("lane_row_buckets")) for (const auto& e : x->a) cfg_.hsd.lane_row_buckets.push_back(e.integer());
     if (const jmin::J* x = c.get("ext")) {   // ND-2: the engine's extension builds (their C tables)
       if (const jmin::J* y = x->get("rowexp")) cfg_.ext_rowexp = y->s;
       if (const jmin::J* y = x->get("hsdprep")) cfg_.ext_hsdprep = y->s;
@@ -196,8 +202,10 @@ std::string Engine::l_key(int64_t R, int32_t mega) const {
 }
 
 int32_t Engine::mega_owner(const std::vector<StepBatch>& b, int64_t R) const {   // (v3.22) engine.c1m_owner, AB off
-  if (!cfg_.c1_mega || !cfg_.c1_runs || R != cfg_.c1_nrm) return -1;
-  return c1m_owner_of(b, cfg_.c1_nrm);
+  if (!cfg_.c1_mega || !cfg_.c1_runs) return -1;
+  if (R == cfg_.c1_nrm) return c1m_owner_of(b, cfg_.c1_nrm);
+  if (cfg_.c1_wide_nrm > 0 && R == cfg_.c1_wide_nrm) return c1m_owner_of(b, cfg_.c1_wide_nrm);
+  return -1;
 }
 
 bool Engine::bm_ready_() const {   // the bitmask variant of graph H can run natively
@@ -219,8 +227,9 @@ std::string Engine::h_key(int64_t R, const d13::HsdStep& c, bool bm) const {   /
   std::string k = join_key({std::to_string(R), "H", std::to_string(c.S_pad), std::to_string(c.D_pad), std::to_string(c.NT)});
   // hsdt_c1d's gvar (HSDT._prepare): c1d on; with SMAX: S_pad <= SMAX and NT <= S_pad; then D_pad == 1 and exactly one rank
   // with drafting rows -> (("c1d", owner),)
-  bool on = cfg_.c1d;
-  if (on && cfg_.c1d_smax > 0 && (c.S_pad > cfg_.c1d_smax || c.NT > c.S_pad)) on = false;
+  bool on = c.use_lane ? cfg_.lane_c1d : cfg_.c1d;
+  const int64_t smax = c.use_lane ? cfg_.lane_c1d_smax : cfg_.c1d_smax;
+  if (on && smax > 0 && (c.S_pad > smax || c.NT > c.S_pad)) on = false;
   if (on && c.D_pad == 1) {
     int owner = -1, n_own = 0;
     for (int r = 0; r < (int)c.dseqs.size(); ++r)
@@ -230,6 +239,7 @@ std::string Engine::h_key(int64_t R, const d13::HsdStep& c, bool bm) const {   /
       }
     if (n_own == 1) k += "|c1d|" + std::to_string(owner);
   }
+  if (c.use_lane && cfg_.hsd.lane_k > 0) k += "|lane|" + std::to_string(cfg_.hsd.lane_k);
   if (bm) k += "|bm";   // Engine._hkey's bitmask variant (R, "H", k + ("bm",)), FPR's ENG_HEAD_BM_GRAPH)
   return k;
 }
@@ -244,6 +254,8 @@ bool Engine::hsd_key_of(const std::vector<StepBatch>& b, d13::HsdStep* k, std::s
     return false;
   };
   int64_t ms = 1, md = 1, mt = 1;
+  bool use_lane = false;
+  const int64_t lane_k1 = cfg_.hsd.lane_k > 0 ? cfg_.hsd.lane_k + 1 : 0;
   k->dseqs.assign(b.size(), {});
   for (size_t r = 0; r < b.size(); ++r) {
     const auto& srl = b[r].sample_rows;
@@ -262,12 +274,18 @@ bool Engine::hsd_key_of(const std::vector<StepBatch>& b, d13::HsdStep* k, std::s
       if (i == 0 || ss != prev) ++nd;
       prev = ss;
     }
+    if (lane_k1 > 0)
+      for (const auto& se : b[r].seqs)
+        if (se.n_rows == lane_k1) { use_lane = true; break; }
     for (int64_t j = 0; j < nd; ++j) k->dseqs[r].push_back({j, j});   // (only the per-rank counts matter for the key)
     ms = std::max<int64_t>(ms, (int64_t)srl.size());
     md = std::max<int64_t>(md, nd);
     mt = std::max<int64_t>(mt, (int64_t)b[r].tail_rows.size());
   }
-  if (!bucket(ms, cfg_.hsd.row_buckets, &k->S_pad) || !bucket(md, cfg_.hsd.seq_buckets, &k->D_pad) ||
+  k->use_lane = use_lane;
+  const auto& rb = (use_lane && !cfg_.hsd.lane_row_buckets.empty()) ? cfg_.hsd.lane_row_buckets : cfg_.hsd.row_buckets;
+  const auto& sb_ = (use_lane && !cfg_.hsd.lane_seq_buckets.empty()) ? cfg_.hsd.lane_seq_buckets : cfg_.hsd.seq_buckets;
+  if (!bucket(ms, rb, &k->S_pad) || !bucket(md, sb_, &k->D_pad) ||
       !bucket(mt, host_->hsd().tail_buckets(k->S_pad), &k->NT)) {
     *why = "HSD rows beyond its largest bucket";
     return false;
@@ -771,7 +789,7 @@ Status Engine::pre(int64_t Rk, int64_t R, const std::vector<StepBatch>& b, const
       p.eg_off_slot = rs.engram_pk_off[4]; p.eg_off_look = rs.engram_pk_off[5]; p.eg_off_counts = rs.engram_pk_off[6];
       p.eg_max_rows = rs.engram_pk_off[1];                 // _pk_off["row0"] = max_rows (ids section)
       p.eg_max_seqs = (rs.engram_pk_off[2] - rs.engram_pk_off[1]);   // nrows - row0 = S
-      p.eg_ring_w = 8;
+      p.eg_ring_w = 16;
     }
     // the Python bookkeeping of the sets this call uses (toggles as Python's)
     const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
@@ -860,7 +878,7 @@ Status Engine::ext_init(std::string* err) {
     hsdprep_ = find_fn(cfg_.ext_hsdprep, "fpr_hsdprep_table", "hsdprep.hsdprep", (int64_t)sizeof(FprHsdprepArgs), err);
     if (hsdprep_ == nullptr) return Status::BAD_ARG;
   }
-  const int64_t MR = (int64_t)NW * (cfg_.hsd.max_seqs + 1), K1 = cfg_.k + 1;
+  const int64_t MR = (int64_t)NW * (cfg_.hsd.max_seqs + 1), K1 = std::max(cfg_.k, cfg_.hsd.lane_k) + 1;
   for (int r = 0; r < h_->n_ranks; ++r) {
     const FprEhRankState& rs = h_->ranks[r];
     if (rs.sampled.ndim != 2 || rs.sampled.shape[1] != K1 || rs.num_sampled.dtype != FPR_EH_I32 ||
@@ -1087,9 +1105,10 @@ bool Engine::is_steady(const std::vector<StepBatch>& b, int64_t R, const StepHos
       auto it = reqs_.find(se.rid);
       if (it != reqs_.end() && it->second.structured) return false;
     }
+  const int64_t lane_k1 = cfg_.hsd.lane_k > 0 ? cfg_.hsd.lane_k + 1 : 0;
   for (const auto& sb : b)
     for (const auto& se : sb.seqs)
-      if (se.kind != "decode" || se.n_rows != cfg_.k1) return false;
+      if (se.kind != "decode" || (se.n_rows != cfg_.k1 && se.n_rows != lane_k1)) return false;
   // Zero-allocation structural equality of Steady.signature across all ranks
   const std::vector<StepBatch>& prev_b = inflight_->batches;
   if (b.size() != prev_b.size()) return false;
@@ -1125,7 +1144,7 @@ Status Engine::defer_extract(Handle* nh, std::string* err) {   // Steady.defer_e
   nh->res_set = res_i_;
   res_i_ = (res_i_ + 1) % NRING;
   const d13::HsdStep& c = nh->cur;   // (hsd.cur = N's step record here)
-  const int64_t n = c.n_req, K1 = cfg_.k + 1;
+  const int64_t n = c.n_req, K1 = std::max(cfg_.k, cfg_.hsd.lane_k) + 1;
   nh->act.clear();
   for (int r = 0; r < h_->n_ranks; ++r)
     if (r < (int)c.dseqs.size() && !c.dseqs[r].empty()) nh->act.push_back(r);
@@ -1393,7 +1412,7 @@ Status Engine::advance(const std::vector<StepBatch>& b, std::string* err) {   //
 
 // ------------------------------------------------------------------------------------------ results
 void Engine::results_from(Handle* h, const int32_t* const* ns, const int64_t* const* smp, const std::vector<StepBatch>* b) {   // nd_hist.cpp
-  results_and_history(h->cur, h_->n_ranks, cfg_.k + 1, ns, smp, &reqs_, &h->res);
+  results_and_history(h->cur, h_->n_ranks, std::max(cfg_.k, cfg_.hsd.lane_k) + 1, ns, smp, &reqs_, &h->res);
   // (v3.39) ND_ACCSTAT: read-only on ns / the step's batches. (jY) mixed_finish's Handle has no batches: it passes them
   if (acc_on_ != 0) acc_count_(h, b != nullptr ? *b : h->batches, ns);
 }
@@ -1406,7 +1425,7 @@ void Engine::acc_count_(const Handle* h, const std::vector<StepBatch>& b, const 
     if (e != nullptr) acc_every_ = std::max<int64_t>(64, std::atoll(e));
     if (acc_on_ != 1) return;
   }
-  const int K = (int)std::min<int64_t>(cfg_.k, 8);
+  const int K = (int)std::min<int64_t>(std::max(cfg_.k, cfg_.hsd.lane_k), 8);
   const d13::HsdStep& c = h->cur;
   int64_t nreq = 0;
   for (int r = 0; r < h_->n_ranks && r < (int)c.dseqs.size(); ++r) nreq += (int64_t)c.dseqs[r].size();
@@ -1483,7 +1502,7 @@ Status Engine::extract(Handle* h, std::string* err) {
     for (int r = 0; r < h_->n_ranks; ++r)
       if (!ck(cudaEventSynchronize(h->ev[r]), "step events", err)) return Status::INTERNAL;
     ResSet& set = res_[NRING];
-    const int64_t n = h->cur.n_req, K1 = cfg_.k + 1;
+    const int64_t n = h->cur.n_req, K1 = std::max(cfg_.k, cfg_.hsd.lane_k) + 1;
     std::vector<int> act;
     for (int r = 0; r < h_->n_ranks; ++r)
       if (!cfg_.res_owner || (r < (int)h->cur.dseqs.size() && !h->cur.dseqs[r].empty())) act.push_back(r);
@@ -1524,7 +1543,13 @@ Status Engine::structured_drafts_(Handle* h, std::string* err) {
 // (v3.26) the shared body: res[r] of the step's batches b (HSD's seq order si = next_ids rows), its grammar rows g
 Status Engine::drafts_into_(const std::vector<StepBatch>& b, const std::vector<GrammarRows>& g, std::vector<StepResult>* resv,
                             std::string* err) {
-  const int64_t K1 = cfg_.k + 1;
+  const int64_t K1 = std::max(cfg_.k, cfg_.hsd.lane_k) + 1;
+  bool use_lane = false;
+  if (cfg_.hsd.lane_k > 0)
+    for (const auto& sb : b)
+      for (const auto& se : sb.seqs)
+        if (se.n_rows == cfg_.hsd.lane_k + 1) { use_lane = true; break; }
+  const int64_t step_k1 = (use_lane ? cfg_.hsd.lane_k : cfg_.k) + 1;
   const int W = std::min<int>({h_->n_ranks, (int)b.size(), (int)resv->size()});
   std::array<std::vector<std::pair<int64_t, Rid>>, NW> wants;
   // Pass 1: collect structured targets and enqueue pinned async D2H on all ranks concurrently
@@ -1570,8 +1595,8 @@ Status Engine::drafts_into_(const std::vector<StepBatch>& b, const std::vector<G
     StepResult& res = (*resv)[(size_t)r];
     const int64_t* buf = st_draft_h_[r];
     for (size_t j = 0; j < want.size(); ++j) {
-      std::vector<int32_t> d((size_t)(K1 - 1));
-      for (int64_t q = 1; q < K1; ++q) d[(size_t)(q - 1)] = (int32_t)buf[j * K1 + q];
+      std::vector<int32_t> d((size_t)(step_k1 - 1));
+      for (int64_t q = 1; q < step_k1; ++q) d[(size_t)(q - 1)] = (int32_t)buf[j * K1 + q];
       res.drafts.emplace_back(want[j].second, std::move(d));
     }
     stats_["structured_drafts"] += (int64_t)want.size();

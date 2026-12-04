@@ -62,6 +62,9 @@ struct HsdConfig {                     // the HSD object's fixed state that _bui
   int64_t max_seqs = 80;               // HSD max_seqs (state slots per rank); MR = W * (max_seqs + 1)
   std::vector<int64_t> seq_buckets;    // HSD.seq_buckets (after FPR_HSD_CAP_BUCKETS)
   std::vector<int64_t> row_buckets;    // HSD.row_buckets = seq_buckets * (k + 1)
+  int64_t lane_k = 0;                  // optional wide-k lane (FPR_DYN_K / FPR_C1_KMAX > k; 0 = off)
+  std::vector<int64_t> lane_seq_buckets;
+  std::vector<int64_t> lane_row_buckets;
   int64_t nt_max = 1536;               // ranks0[0].b["aux"].shape[0] (tail rows): tail_buckets()
   bool pool = true;                    // window pools bound (served); false = private rings (tests)
   int64_t window = 128;                // drafter.WINDOW
@@ -87,6 +90,7 @@ struct HsdStep {                       // hsd._Step (self.cur) + _build's return
   std::vector<std::vector<std::pair<int64_t, int64_t>>> dseqs;   // per rank: (seq index in batch.seqs, request index)
   std::vector<std::string> rids;       // [WD]: rid per drafting request ("" = None)
   bool has_bm = false;
+  bool use_lane = false;               // true when this step runs on the wide-k lane HSD (k = lane_k)
 };
 
 }  // namespace d13

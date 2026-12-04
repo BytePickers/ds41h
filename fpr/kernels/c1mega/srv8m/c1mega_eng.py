@@ -35,15 +35,15 @@ W, D, NRM, HC = 4, 5120, 4, 4
 AUX_LAYERS = (37, 38, 39)
 
 
-def ext():
+def ext(src=None, build=None):
     """The c1mega extension. Tests: env C1M_SRC = another source file in this directory (a kernel variant) -> its own build
     directory and module name, so variants can be queued side by side. Serving: env C1M_BUILD = the served build root
     (C1M_BUILD=build_srv: fpr/kernels/c1mega/build_srv, prebuilt before the slot starts; relative = to this directory);
     tests never set it (c1m_buildguard refuses), so they build under build/ and never touch the served build."""
     from torch.utils.cpp_extension import load
-    src = os.environ.get("C1M_SRC", "c1mega.cu")
+    src = src or os.environ.get("C1M_SRC", "c1mega.cu")
     tag = "" if src == "c1mega.cu" else "_" + os.path.splitext(os.path.basename(src))[0]
-    bd = os.path.join(HERE, os.environ.get("C1M_BUILD", "build"), "c1m" + tag)
+    bd = os.path.join(HERE, build or os.environ.get("C1M_BUILD", "build"), "c1m" + tag)
     os.makedirs(bd, exist_ok=True)
     return load(name="c1mega_ext" + tag, sources=[os.path.join(HERE, src)], build_directory=bd, verbose=False,
                 extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a"])
@@ -60,11 +60,16 @@ def fn_slices(fn):
 
 
 class C1Mega:
-    def __init__(self, eng, index_layers, engram_layers, cut=None, log=print, tim=False, amode=3, b16=None):
+    def __init__(self, eng, index_layers, engram_layers, cut=None, log=print, tim=False, amode=3, b16=None,
+                 src=None, build=None, _is_wide=False):
         self.eng, self.log, self.tim = eng, log, tim   # tim: per-CTA stamps of each launch's "last" / "first" layer (tests)
         # tests: tim_layer = stamp that layer instead (with tim set); nr = the real rows the packs pass
         # (runtime NR <= the build's NRM; the engine's C1 bucket is 4)
         self.tim_layer, self.nr = None, NRM
+        if os.environ.get("C1M_PROF_LAYER", ""):
+            self.tim = True
+            self.tim_layer = int(os.environ["C1M_PROF_LAYER"])
+            self._prof_started = False
         # amode: 1 = the owner attends all 64 heads (q / o exchanged); 2 = every GPU its 16 heads on the owner's KV pages
         # (peer reads: far too slow, kept for reference); 3 = every GPU its 16 heads, the owner pushes each row's selected
         # KV records (window + top-k) into every peer's staging during the layer's front half (posted NVLink stores);
@@ -84,7 +89,11 @@ class C1Mega:
         # exact in-register bf16 (bitwise with the bf16 quarters); excludes "wo_a" / "wo_b"
         assert self.amode in (1, 2, 3) and set(self.b16) <= {"wqkv", "wo_a", "wo_b", "sh", "sh1", "sh2", "qb8", "woa8", "wob8"}, (amode, b16)
         assert not ({"wo_a", "woa8"} <= set(self.b16) or {"wo_b", "wob8"} <= set(self.b16)), ("wo_a / wo_b: ONE source", self.b16)
-        self.X = ext()
+        self.X = ext(src, build) if src else ext()
+        # Optional Dual-TU regular-layer module (C1M_REG_SRC): runs non-index/non-Engram layers without c1idx in the TU
+        # (eliminates Hopper ptxas C7510 WGMMA serialization -> true DEPBAR 0x1 QGMMA + optional FP8 wqkv on regular layers).
+        reg_src = os.environ.get("C1M_REG_SRC", "")
+        self.X_reg = ext(reg_src, os.environ.get("C1M_REG_BUILD") or os.environ.get("C1M_BUILD", "build")) if reg_src else None
         # the build's row maximum (C1M_NRM; k = 5: 6, k = 7: 8) and counter count: the scratch is sized by them
         self.NRM = int(getattr(self.X, "nrm", lambda: NRM)())
         self.nr = self.NRM
@@ -92,6 +101,15 @@ class C1Mega:
         self.lam = int(getattr(self.X, "lamport", lambda: 0)())
         self.a8c = int(getattr(self.X, "a8c", lambda: 0)())
         self._a8c_s128 = {}
+        self._reg_qa16 = "wqkv" in self.b16
+        if self.X_reg is not None:
+            assert int(self.X_reg.nrm()) == self.NRM and int(self.X_reg.cnt_n()) == self.CN, "C1M_REG_SRC shape mismatch"
+            assert int(self.X_reg.stg_bytes()) == int(self.X.stg_bytes()), "C1M_REG_SRC stg_bytes mismatch"
+            if hasattr(self.X_reg, "fixed_config"):
+                rfam, rfb, _ = self.X_reg.fixed_config()
+                assert rfam in (-1, self.amode), f"C1M_REG_SRC amode mismatch: {rfam} vs {self.amode}"
+                if rfb >= 0:
+                    self._reg_qa16 = bool(rfb & 1)
         if hasattr(self.X, "fixed_config"):   # a deployment build (c1mega_dep*.cu): its compile-time config must match
             fam, fb, _ = self.X.fixed_config()
             bits = (1 if "wqkv" in self.b16 else 0) | (2 if "wo_a" in self.b16 else 0) | (4 if "wo_b" in self.b16 else 0) | (
@@ -118,16 +136,25 @@ class C1Mega:
         if ce is not None:
             cut = None if ce == "none" else int(ce)
         Ls = list(eng.layers)
+        if self.X_reg is not None and self.ixm:
+            ix_set = set(self.index_layers) | set(self.engram_layers)
+            if self.ix.e0_on and not self.ix.e0k:
+                ix_set.add(0)
+            self.reg_layers = {L for L in Ls if L not in ix_set}
+        else:
+            self.reg_layers = set()
         self.runs = []
         for i, L in enumerate(Ls):
             if L in special:
                 continue
-            new = not self.runs or Ls[i - 1] != self.runs[-1][-1] or (cut is not None and L == cut)
+            reg_flip = bool(self.runs) and ((L in self.reg_layers) != (self.runs[-1][-1] in self.reg_layers))
+            new = not self.runs or Ls[i - 1] != self.runs[-1][-1] or (cut is not None and L == cut) or reg_flip
             if new:
                 self.runs.append([L])
             else:
                 self.runs[-1].append(L)
         self.runs = [tuple(r) for r in self.runs]
+        self.run_is_reg = [bool(self.X_reg is not None and all(L in self.reg_layers for L in run)) for run in self.runs]
         self.first = {run[0]: k for k, run in enumerate(self.runs)}
         self.member = {L for run in self.runs for L in run}
         self._w = {}          # (r, L) -> (wt list, fw list, tensor maps, the engine's bf16 tensors used)
@@ -136,10 +163,21 @@ class C1Mega:
         self._packs = {}      # (R, owner, run index) -> [device Args per rank]
         self._warmed = set()  # (owner, aux shape, aux strides) whose aux ops ran once outside a launch window
         self.stats = dict(launches=0)
+        wide_src = "" if _is_wide else os.environ.get("C1M_WIDE_SRC", "")
+        if wide_src:
+            wide_build = os.environ.get("C1M_WIDE_BUILD") or os.environ.get("C1M_BUILD", "build")
+            self.wide = C1Mega(eng, index_layers, engram_layers, cut=cut, log=log, tim=tim, amode=amode, b16=b16,
+                               src=wide_src, build=wide_build, _is_wide=True)
+            self.WIDE_NRM = self.wide.NRM
+        else:
+            self.wide = None
+            self.WIDE_NRM = 0
 
     # ---------------------------------------------------------------------------------------------- eligibility
     def owner_of(self, st, batches) -> int | None:
-        """The rank holding all rows of a C1 decode step (4-row bucket, exactly one rank with rows), else None."""
+        """The rank holding all rows of a C1 decode step (NRM-row bucket, exactly one rank with rows), else None."""
+        if self.wide is not None and st[0]["R"] == self.WIDE_NRM:
+            return self.wide.owner_of(st, batches)
         if not self.runs:
             return None
         s0 = st[0]
@@ -189,7 +227,10 @@ class C1Mega:
                     wqb_sp = torch.zeros(256, 48, dtype=torch.uint8)
                     wqb_sp[:, :40] = wqb_s[256 * r: 256 * (r + 1)]
                     e8 = torch.zeros(0, dtype=torch.uint8)
-                    qa16, oa16, ob16 = "wqkv" in self.b16, "wo_a" in self.b16, "wo_b" in self.b16
+                    is_reg = L in self.reg_layers
+                    X_L = self.X_reg if is_reg else self.X
+                    qa16 = self._reg_qa16 if is_reg else ("wqkv" in self.b16)
+                    oa16, ob16 = "wo_a" in self.b16, "wo_b" in self.b16
                     oa8, ob8 = "woa8" in self.b16, "wob8" in self.b16
                     wo8 = [e8, e8]   # (srv8x) this rank's views of the engine's W8A16 packed wo_a / wo_b
                     for i_, (nm_, on_, shp_) in enumerate((("wo_a", oa8, (32, 32, 32896)), ("wo_b", ob8, (64, 20, 32896)))):
@@ -235,6 +276,8 @@ class C1Mega:
                         if self.a8c & 2:   # (C1M_A8C bit 2) q_a|wkv on A8c["qkv"]: [1792][5120] folded e4m3 + s128 [14][40]
                             assert not qa16, "C1M_A8C bit 2 build: q_a|wkv must take the fp8 path (C1M_B16 without wqkv)"
                             wqkv_p, wqkvs_p = self._a8c_qkv(L, AW, dev)
+                        elif getattr(X_L, "wqkv_f8bf", lambda: False)():
+                            wqkv_p, wqkvs_p = wqkv, wqkv_s
                         else:
                             wqkv_p, wqkvs_p = (e8 if qa16 else wqkv), (e8 if qa16 else wqkv_s)
                         front = [afn_sl, asc, aba, lw["na"].float().cpu(), wqkv_p, wqkvs_p,
@@ -259,14 +302,14 @@ class C1Mega:
                             assert lw["sw2"].dtype == torch.bfloat16 and tuple(lw["sw2"].shape) == (5120, 576), lw["sw2"].shape
                         sht = (lw["sw13"].contiguous() if s1 else e16, lw["sw2"].contiguous() if s2 else e16)
                         b16m = (b16t[0], e16, e16) if woq is not None else b16t
-                        tmc = self.X.maps3(wt[0], wt[2], fw[4], fw[8] if qbv is None else qbv, wt[10], wt[14], wt[15], wt[4], fw[0], *b16m, *sht)
+                        tmc = X_L.maps3(wt[0], wt[2], fw[4], fw[8] if qbv is None else qbv, wt[10], wt[14], wt[15], wt[4], fw[0], *b16m, *sht)
                         if woq is not None:
-                            self.X.map_woq(tmc, woq[0], woq[1], r)
+                            X_L.map_woq(tmc, woq[0], woq[1], r)
                             b16t = (b16t[0], woq[0], woq[1])
                         if oa8 or ob8:   # (srv8x) TM_WOA8 / TM_WOB8 (+ scales) on the packed views; patch_wo8 takes their pointers
-                            self.X.map_wo8(tmc, wo8[0], wo8[1])
+                            X_L.map_wo8(tmc, wo8[0], wo8[1])
                         if self.lam & 8:   # (C1M_RKS builds: the split-K router's gate column tiles)
-                            self.X.map_gate16(tmc, wt[8])   # (the gate tensor the kernel reads: lw["gate_w"])
+                            X_L.map_gate16(tmc, wt[8])   # (the gate tensor the kernel reads: lw["gate_w"])
                         tm = tmc.to(dev)
                     self._w[(r, L)] = (wt, fw, tm, b16t, sht, qbv, wo8)
         for d in eng.devs:
@@ -274,6 +317,34 @@ class C1Mega:
         self.log(f"c1mega: weight copies of layers {sorted(self.member)} (bf16 streamed: {self.b16 or 'none'}) in "
                  f"{time.time() - t0:.0f} s: {self.added[0] / 1e6:.1f} MB per GPU ({self.added[0] / len(self.member) / 1e6:.1f} MB "
                  f"per layer), allocated {[round(torch.cuda.memory_allocated(d) / 1e9, 1) for d in eng.devs]} GB")
+        if self.wide is not None and not self.wide._w:
+            self.wide._weights_from(self)
+
+    def _weights_from(self, other: "C1Mega") -> None:
+        """DualC1Mega: reuse read-only GPU weights from `other` (0 MB duplicated) and build only this TU's TMA maps."""
+        if self._w:
+            return
+        eng = self.eng
+        oa8, ob8 = "woa8" in self.b16, "wob8" in self.b16
+        oa16, ob16 = "wo_a" in self.b16, "wo_b" in self.b16
+        for (r, L), (wt, fw, _tm, b16t, sht, qbv, wo8) in other._w.items():
+            dev = eng.devs[r]
+            with torch.cuda.device(dev):
+                e16 = torch.zeros(0, dtype=torch.bfloat16, device=dev)
+                woq_on = (oa16 or ob16) and (self.woq or b16t[1].numel() or b16t[2].numel())
+                b16m = (b16t[0], e16, e16) if woq_on else b16t
+                tmc = self.X.maps3(wt[0], wt[2], fw[4], fw[8] if qbv is None else qbv, wt[10], wt[14], wt[15], wt[4], fw[0], *b16m, *sht)
+                if woq_on:
+                    self.X.map_woq(tmc, b16t[1], b16t[2], r)
+                if oa8 or ob8:
+                    self.X.map_wo8(tmc, wo8[0], wo8[1])
+                if self.lam & 8:
+                    self.X.map_gate16(tmc, wt[8])
+                tm = tmc.to(dev)
+            self._w[(r, L)] = (wt, fw, tm, b16t, sht, qbv, wo8)
+        for d in eng.devs:
+            torch.cuda.synchronize(d)
+        self.log(f"c1mega wide (NRM={self.NRM}): shared GPU weights from NRM={other.NRM}, rebuilt {len(self._w)} TMA map sets")
 
     def _a8c_woa(self, L, r, AW, woa, woa_s, dev):
         """16r + 15 ([64][32] per layer: one scale per 128 rows x 128 K) as uint8 [16][128] for the stages'
@@ -357,11 +428,70 @@ class C1Mega:
                 B["am"] = z(M, D, dt=bf)   # the owner's aux mean output (_aux); allocated last: the hot buffers keep their places
                 bufs.append(B)
         self._bufs = bufs
+        if os.environ.get("C1M_PROF_LAYER", "") and not getattr(self, "_prof_started", False):
+            self._prof_started = True
+            import threading, time
+            def _prof_loop():
+                seq = [(0, "start"), (14, "A1_bd"), (15, "A2_img"), (16, "A3_wqkv"), (24, "A4_qa_qb"), (17, "A5_qb_ue"),
+                       (25, "A6_attn"), (19, "A6_comb"), (26, "og_img"), (1, "F1_woa"), (2, "z_wait"), (3, "F2_wob"),
+                       (4, "AR1"), (5, "G_bd"), (7, "F_img"), (23, "router"), (8, "top6"), (11, "MoE_12"), (12, "MoE_end"), (13, "comb_AR2")]
+                last_t0 = 0
+                for _ in range(180):
+                    time.sleep(2.0)
+                    try:
+                        t = self._bufs[0]["tim"].view(132, 4, 48).cpu().numpy()
+                        t0 = int(t[0, 0, 0])
+                        t13 = int(t[0, 0, 13])
+                        if t13 > t0 > 0 and t0 != last_t0:
+                            last_t0 = t0
+                            parts = []
+                            prev = t0
+                            for sid, nm in seq[1:]:
+                                vals = t[:128, 0, sid]
+                                v = int(vals[vals > 0].max()) if (vals > 0).any() else prev
+                                parts.append(f"{nm}:{max(0, v - prev)/1e3:.1f}")
+                                if v > prev:
+                                    prev = v
+                            tot = (int(t[:128, 0, 13].max()) - t0) / 1e3
+                            dw = int(t[:128, 1, 13].max()) / 1e3
+                            sw = int(t[:128, 2, 13].max()) / 1e3
+                            # Per-class MoE_12 (8->11) & dw/sw deltas
+                            mA = (t[:56, 0, 11] - t[:56, 0, 8]) / 1e3
+                            mB = (t[56:128, 0, 11] - t[56:128, 0, 8]) / 1e3
+                            mS = (t[128:132, 0, 11] - t[128:132, 0, 8]) / 1e3
+                            dwA = (t[:56, 1, 11] - t[:56, 1, 8]) / 1e3
+                            dwB = (t[56:128, 1, 11] - t[56:128, 1, 8]) / 1e3
+                            swA = (t[:56, 2, 11] - t[:56, 2, 8]) / 1e3
+                            swB = (t[56:128, 2, 11] - t[56:128, 2, 8]) / 1e3
+                            self.log(f"C1M_PROF L={self.tim_layer} tot={tot:.1f}us (dw={dw:.1f} sw={sw:.1f}) | " + " ".join(parts))
+                            self.log(f"C1M_MOE  A(0..55): {mA.min():.1f}/{mA.mean():.1f}/{mA.max():.1f}us (dw={dwA.mean():.1f} sw={swA.mean():.1f}) | "
+                                     f"B(56..127): {mB.min():.1f}/{mB.mean():.1f}/{mB.max():.1f}us (dw={dwB.mean():.1f} sw={swB.mean():.1f}) | "
+                                     f"S(128..131): {mS.min():.1f}/{mS.max():.1f}us")
+                            if int(t[0, 0, 37]) > 0:
+                                clk_ghz = float(t[0, 3, 11] - t[0, 3, 8]) / max(1.0, float(t[0, 0, 11] - t[0, 0, 8]))
+                                for ci in (0, 56):
+                                    self.log(f"C1M_QG   c={ci:2d} nexp={int(t[ci,0,37])} ng1={int(t[ci,0,38])} ng2={int(t[ci,0,39])} clk={clk_ghz:.3f}GHz | "
+                                             f"fimg={t[ci,0,30]/1e3:.1f} sh1={t[ci,0,31]/1e3:.1f} g1={t[ci,0,32]/1e3:.1f} g1e={t[ci,0,33]/1e3:.1f} "
+                                             f"g2={t[ci,0,34]/1e3:.1f} sh2={t[ci,0,35]/1e3:.1f} cw={t[ci,0,36]/1e3:.1f} sk={t[ci,0,40]/1e3:.1f}")
+                            # Also show top dw/sw contributors outside MoE
+                            dws = []
+                            psid = 0
+                            for sid, nm in seq[1:]:
+                                dd = (t[:128, 1, sid] - t[:128, 1, psid]).max() / 1e3
+                                ds = (t[:128, 2, sid] - t[:128, 2, psid]).max() / 1e3
+                                if dd >= 1.5 or ds >= 1.5:
+                                    dws.append(f"{nm}(dw={dd:.1f},sw={ds:.1f})")
+                                psid = sid
+                            self.log("C1M_WAIT " + " ".join(dws))
+                    except Exception:
+                        pass
+            threading.Thread(target=_prof_loop, daemon=True).start()
 
     # ---------------------------------------------------------------------------------------------- argument blocks
     def _pack(self, st, owner: int, k: int):
         import geometry as G
-        eng, X, run = self.eng, self.X, self.runs[k]
+        eng, run = self.eng, self.runs[k]
+        X = self.X_reg if self.run_is_reg[k] else self.X
         bufs = self._bufs
         so = st[owner]
         ar1, ar2 = [b["ar1"] for b in bufs], [b["ar2"] for b in bufs]
@@ -443,6 +573,8 @@ class C1Mega:
     def run(self, r: int, s: dict, L: int, st: list) -> None:
         """Engine hook, called for every rank and every layer of a C1 step: launches the run that starts at L (no-op for
         the other layers of a run). Issue order: all ranks' launch of a run before the next piece (Engine._issue's each)."""
+        if self.wide is not None and s["R"] == self.WIDE_NRM:
+            return self.wide.run(r, s, L, st)
         k = self.first.get(L)
         if k is None:
             return
@@ -470,7 +602,8 @@ class C1Mega:
             elif self.ix.e0_on and 0 in run and r == owner:   # E0 reads both layers' gathered rows in layer 0
                 for ev_ in self.eng.hooks.engram[r].ev[:2]:
                     torch.cuda.current_stream().wait_event(ev_)
-        self.X.run(self._packs[key][r], len(run), True)
+        X = self.X_reg if self.run_is_reg[k] else self.X
+        X.run(self._packs[key][r], len(run), True)
         self.stats["launches"] += 1
         if r == owner:
             self._aux(self._bufs[r], s["aux"], run)

@@ -27,6 +27,7 @@ KINDS3 = {
     "s8m_nox2": (os.path.join(HERE, "c1d_s8m3_nox2.cu"), ()),
     "s8m_nox2_k5": (os.path.join(HERE, "c1d_s8m3_nox2_k5.cu"), ()),
     "s8m_nox2_k7": (os.path.join(HERE, "c1d_s8m3_nox2_k7.cu"), ()),
+    "s8m_qgmma_k7": (os.path.join(HERE, "c1d_s8m3_qgmma_k7.cu"), ()),
 }
 for k_, v_ in KINDS3.items():
     _C.KINDS.setdefault(k_, v_)

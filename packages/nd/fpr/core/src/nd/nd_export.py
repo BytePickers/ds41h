@@ -482,11 +482,12 @@ def _c1m_facts(eng, EM) -> dict:
     self.runs`), NRM (the adapter module's), ENG_C1_MEGA_AB (per-arm keys: nd refuses), C1M_IX + C1IDX_E0 (ix.e0_on:
     e0_prepare on mega steps: nd refuses). ENG_C1_MEGA off: zeros. The adapter is built at engine init (C1_MEGA)."""
     if not bool(getattr(EM, "C1_MEGA", False)):
-        return dict(c1_runs=False, c1_nrm=4, c1_ab=False, c1_e0=False)
+        return dict(c1_runs=False, c1_nrm=4, c1_wide_nrm=0, c1_ab=False, c1_e0=False)
     a = eng.c1m()
     am = sys.modules.get(type(a).__module__)
     ix = getattr(a, "ix", None)
     return dict(c1_runs=bool(getattr(a, "runs", None)), c1_nrm=int(getattr(a, "NRM", getattr(am, "NRM", 4))),
+                c1_wide_nrm=int(getattr(a, "WIDE_NRM", 0)),
                 c1_ab=bool(getattr(EM, "C1_MEGA_AB", None)), c1_e0=bool(ix is not None and getattr(ix, "e0_on", False)))
 
 
@@ -1061,10 +1062,19 @@ class Exporter:
         if hsd is not None:
             HM = sys.modules[type(hsd).__module__]
             HS = HM if hasattr(HM, "_Step") else sys.modules.get("hsd", HM)
+            smax_env = int(os.environ.get("HSDT_C1D_SMAX", "0") or 0)
             c.update(k=int(hsd.k), hsd_max_seqs=int(hsd.max_seqs), hsd_seq_buckets=[int(x) for x in hsd.seq_buckets],
                      hsd_row_buckets=[int(x) for x in hsd.row_buckets], hsd_nt_max=int(hsd.ranks0[0].b["aux"].shape[0]),
                      hsd_pool=bool(hsd.pool), hsd_window=int(HS.DR.WINDOW), hsd_ring=int(HS.DR.RING),
-                     c1d=bool(getattr(hsd, "_c1d_cfg", False)), c1d_smax=int(getattr(HM, "SMAX", 0) or 0))
+                     c1d=bool(getattr(hsd, "_c1d_cfg", False)),
+                     c1d_smax=int(getattr(HM, "SMAX", 0) or smax_env))
+            lane = getattr(hsd, "lane", None)
+            if lane is not None:
+                c.update(lane_k1=int(lane.k + 1), lane_k=int(lane.k),
+                         lane_seq_buckets=[int(x) for x in lane.seq_buckets],
+                         lane_row_buckets=[int(x) for x in lane.row_buckets],
+                         lane_c1d=bool(getattr(lane, "_c1d_cfg", False)),
+                         lane_c1d_smax=int(smax_env or (lane.k + 1)))
         return json.dumps(c, sort_keys=True)
 
     # ------------------------------------------------------------------ events

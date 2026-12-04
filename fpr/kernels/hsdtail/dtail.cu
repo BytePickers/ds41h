@@ -28,7 +28,7 @@
 namespace dt {
 constexpr int K = 5120, RW = 256, G = 132, THR = 256, NW = THR / 32;
 constexpr int APAD = K + 64;              // SMEM row stride of the quantized activations (bank-conflict-free 16-B reads)
-constexpr int MAXR = 12, MAXQ = 4, MAXS = 4, MAXV = 256;   // rows, requests, Markov slots, vocab rows per CTA
+constexpr int MAXR = 12, MAXQ = 4, MAXS = 8, MAXV = 256;   // rows, requests, Markov slots, vocab rows per CTA
 constexpr int NWRD = 8;                   // words per exchange entry (5 used)
 constexpr unsigned SENT = 0xFFFFFFFFu;
 
@@ -112,7 +112,7 @@ __device__ __forceinline__ void amax_merge(float& v, int& i, float v2, int i2) {
 
 #define STAMP(i)                                                                                         \
   do {                                                                                                   \
-    if (A.dbg && threadIdx.x == 0) {                                                                     \
+    if (A.dbg && threadIdx.x == 0 && (i) < 16) {                                                         \
       unsigned long long t_;                                                                             \
       asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_));                                            \
       A.dbg[blockIdx.x * 16 + (i)] = t_;                                                                  \
@@ -582,7 +582,7 @@ void dtail(torch::Tensor hd, torch::Tensor wq, torch::Tensor ws, torch::Tensor w
   const int R = (int)hd.size(0);
   TORCH_CHECK(hd.scalar_type() == torch::kBFloat16 && hd.is_contiguous() && hd.size(1) == K && R == n * k && R <= MAXR,
               "dtail: hd [n * k <= 12, 5120] bf16");
-  TORCH_CHECK(n <= MAXQ && k <= MAXS && xpeers.size() == 4, "dtail: n <= 4, k <= 4, 4 peers");
+  TORCH_CHECK(n <= MAXQ && k <= MAXS && xpeers.size() == 4, "dtail: n <= 4, k <= 8, 4 peers");
   TORCH_CHECK(wq.is_contiguous() && wq.size(1) == K && wq.element_size() == 1, "dtail: wq [loc, 5120] e4m3");
   const int loc = (int)wq.size(0);
   TORCH_CHECK(loc % 8 == 0 && (loc / 8 + G - 1) / G * 8 <= MAXV, "dtail: vocab slice");
