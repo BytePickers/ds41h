@@ -340,6 +340,11 @@ C128_RSL_MAXR = int(os.environ.get("ENG_C128_RSL_MAXR", "256"))
 C128_RSL_GRID = int(os.environ.get("ENG_C128_RSL_GRID", "264"))
 C128_RSF_MHC = os.environ.get("ENG_C128_RSF_MHC", "0") == "1"   # R7: fold Lamport RS sum into mhcf::k_frow_rsl (37/40 layers, bit-exact)
 C128_AG_SEP = os.environ.get("ENG_C128_AG_SEP", "0") == "1"     # R8: dedicated ag_stream for C128_AGF + mix_stream + defer ffn fmix past Router GEMM (bit-exact)
+C128_RTOP_AGW = os.environ.get("ENG_C128_RTOP_AGW", "0") == "1" # R8E: ag_push_noep + fused 4-warp/CTA rtop_agw (bit-exact)
+C128_AGF_NCTA = int(os.environ.get("ENG_C128_AGF_NCTA", "12"))  # R8E: per-dest CTAs for ag_push_noep at R<=128
+C128_ATTN_MIX_DEFER = os.environ.get("ENG_C128_ATTN_MIX_DEFER", "0") == "1"  # R8E: defer attn_bd fmix+fbm8 onto side past QKV (bit-exact)
+C128_FFN_MIX_IN_MOE = os.environ.get("ENG_C128_FFN_MIX_IN_MOE", "0") == "1"  # R8E: defer ffn_bd fmix+fbm8 onto side inside p_moe after sh2 (zero Phase-D contention, bit-exact)
+C128_ENGRAM_SPLIT = os.environ.get("ENG_C128_ENGRAM_SPLIT", "0") == "1"  # R8E: fuse embed+hc4 before Engram + split Engram L14 out of Layer 0 into L1 p_rs (bit-exact)
 MIX_ONE_BUCKET = os.environ.get("ENG_MIX_ONE_BUCKET", "0") == "1"   # production evicts a
     # mixed bucket every ~1.6 s per slot, LRU thrash over ~32 A sizes, and IMAs track evictions): ONE A bucket at the largest
     # row count (rnd(max_mixed_rows)) is carved once and never evicted; a step of R rows runs on a cached VIEW state over it
@@ -1271,7 +1276,8 @@ class Engine:
         self.tb = WK.TableBuilder(stub_indexer=self.wants_stub_indexer)        # tests without a worker
         self.tb_tail = WK.TableBuilder(stub_indexer=self.wants_stub_indexer)   # mixed steps: the tail rows' tables
         self.streams = [torch.cuda.Stream(device=d, priority=STREAM_PRIO) for d in self.devs]   # ENG_STREAM_PRIO
-        self.side = [torch.cuda.Stream(device=d) for d in self.devs]
+        side_prio = int(os.environ.get("ENG_SIDE_PRIO", "0"))
+        self.side = [torch.cuda.Stream(device=d, priority=side_prio) for d in self.devs]
         self.ag_stream = [torch.cuda.Stream(device=d, priority=STREAM_PRIO) for d in self.devs]
         self.mix_stream = [torch.cuda.Stream(device=d) for d in self.devs]
         self.estream = [torch.cuda.Stream(device=d) for d in self.devs]     # Engram's token-only side work
@@ -2040,7 +2046,9 @@ class Engine:
                      fl_s=torch.zeros(4, dtype=i32, device=dev), ep_f=torch.zeros(1, dtype=i32, device=dev),
                      ep_s=torch.zeros(1, dtype=i32, device=dev))
             if C128_AGF and C1_COMM and moe == "raw" and 33 <= R <= 320:   # ENG_C128_AGF flag / epoch (zeroed)
-                s.update(agf_fl=torch.zeros(4, dtype=i32, device=dev), agf_ep=torch.zeros(1, dtype=i32, device=dev))
+                s.update(agf_fl=torch.zeros(4, dtype=i32, device=dev), agf_ep=torch.zeros(1, dtype=i32, device=dev),
+                         rt_fl=torch.zeros(4, dtype=i32, device=dev), rt_ep=torch.zeros(1, dtype=i32, device=dev),
+                         rt_tk=torch.zeros(4, dtype=i32, device=dev))
             if C128_RSL and C1_COMM and moe == "raw" and C128_RSL_MINR <= R <= C128_RSL_MAXR:   # ENG_C128_RSL slots
                 s.update(rs_lb128=torch.full((2, W, R, D), -0.0, dtype=bf, device=dev),
                          rs_ltk128=torch.zeros(C128_RSL_GRID, dtype=i32, device=dev))
@@ -2605,6 +2613,9 @@ class Engine:
         ev = s.pop("mix_ev", None)
         if ev is not None:
             torch.cuda.current_stream().wait_event(ev)
+        ev_a = s.pop("agf_join_ev", None)
+        if ev_a is not None:
+            torch.cuda.current_stream().wait_event(ev_a)
         if pf and C1_L2PF and "pf_evs" in s:   # ENG_C1_L2PF: graph ends / cuts join the prefetch branches (not the
             self._pf_join(s)                    # boundaries' own joins: the main stream never waits for a prefetch)
 
@@ -2705,7 +2716,7 @@ class Engine:
             cur = torch.cuda.current_stream()
             ev = torch.cuda.Event()
             ev.record(cur)
-            if C128_AG_SEP and defer_mix:
+            if defer_mix:
                 s["_defer_fmix"] = (ev, F, xn, R, fnf, sc, bs, pre, post, comb)
                 return
             ms = self.mix_stream[r] if C128_AG_SEP else self.side[r]
@@ -2848,18 +2859,30 @@ class Engine:
         if "embed" in CXX_PIECES and s.get("moe") == "prod" and not torch.cuda.is_current_stream_capturing() and \
                 self._cxx_drv().piece("embed", r, s, None):   # ENG_MIXED_CXX_PIECES: ids32 + Engram prepare + gather in C++
             return
+        R = s["R"]
+        mm = s.get("mm_emb")
+        e0 = self._c1m_e0(s) if self.hooks.engram is not None else None
+        if (C128_ENGRAM_SPLIT and s.get("moe") == "raw" and R >= 33 and e0 is None
+                and mm is None and not s.get("inject_input")):
+            # R8E: fused embed + 4x HC broadcast + ids32 BEFORE Engram so eg::k_gather never stalls embed,
+            # and split Engram l=1 (Layer 14) out of Layer 0 into L=1 p_rs (aligning wkv(1) with L2 metadata hole).
+            ids32 = self.hooks.ids32[r][:R] if self.hooks.engram is not None else s["empty_i"]
+            self.c1x().embed_hc4(self.glob[r]["emb"], s["tok"], s["res0"], ids32)
+            if self.hooks.engram is not None:
+                split = (self.layers[0] <= 1 and self.layers[-1] >= 14)
+                self.hooks.engram[r].prepare(R, stream=self.estream[r], layers=(0,) if split else (0, 1))
+                if split:
+                    s["_eg_split_l1"] = True
+            return
         if self.hooks.engram is not None:      # token-only Engram work (hash, host-table gathers, wkv) on its own stream
-            self.hooks.ids32[r][: s["R"]].copy_(s["tok"])
-            e0 = self._c1m_e0(s)
+            self.hooks.ids32[r][:R].copy_(s["tok"])
             if e0 is not None:   # ENG_C1_MEGA + C1M_IX + C1IDX_E0: c1mega's layer 0 computes the wkv GEMVs: hash + gathers only
-                e0.e0_prepare(r, s["R"], stream=self.estream[r])
+                e0.e0_prepare(r, R, stream=self.estream[r])
             else:
-                self.hooks.engram[r].prepare(s["R"], stream=self.estream[r])
+                self.hooks.engram[r].prepare(R, stream=self.estream[r])
         if s.get("inject_input"):      # tests: the first layer's input stream was set directly (captured data)
             return
-        R = s["R"]
         emb = torch.index_select(self.glob[r]["emb"], 0, s["tok"])
-        mm = s.get("mm_emb")
         if mm is not None:             # images: span rows take their embedding instead of the token's, before the hc copies
             emb.index_copy_(0, mm[0], mm[1])
         s["res0"].copy_(emb.unsqueeze(1).expand(R, HC, D))
@@ -2889,12 +2912,32 @@ class Engine:
         fold = s.pop("fold_x", None) if x is s.get("moe_out") else None
         fold_rsl = s.pop("fold_rsl", None) if x is s.get("moe_out") else None
         self._split_bd(r, s, k1, s["X"], lag, lw["sa"], lw["ba"], lw["na"], s["a"], s["empty_i"], s["a_pre"], s["a_post"],
-                       s["a_comb"], fused=(x, res, post, comb, lw.get("fa_f"), lw["fa"]), fold=fold, fold_rsl=fold_rsl)
+                       s["a_comb"], fused=(x, res, post, comb, lw.get("fa_f"), lw["fa"]), fold=fold, fold_rsl=fold_rsl,
+                       defer_mix=bool(C128_ATTN_MIX_DEFER and s.get("moe") == "raw" and 33 <= s["R"] <= 320))
         if L in AUX_LAYERS:  # DSpark aux = stock previous_post.mean(dim=1) on the bf16 block input (hsd.aux_of: fp32 sum,
             s["aux"][:, AUX_LAYERS.index(L)].copy_(s["X"].mean(1))   # one bf16 rounding)
 
+    def _flush_defer_mix(self, r: int, s: dict, wait_ev=None) -> None:
+        df = s.pop("_defer_fmix", None)
+        if df is None:
+            return
+        _ev0, F_, xn_, R_, fnf_, sc_, bs_, pre_, post_, comb_ = df
+        if wait_ev is None:
+            wait_ev = torch.cuda.Event()
+            wait_ev.record(torch.cuda.current_stream())
+        ms = self.mix_stream[r] if C128_AG_SEP else self.side[r]
+        with torch.cuda.stream(ms):
+            ms.wait_event(wait_ev)
+            part = s["part_mhc"]
+            F_.fmix(xn_[:R_], R_, fnf_, part, 0)
+            F_.fb_mix(part, R_, sc_, bs_, self.mcfg.norm_eps, self.mcfg.hc_eps, self.mcfg.hc_iters, pre_[:R_], post_[:R_], comb_[:R_])
+            ev2 = torch.cuda.Event()
+            ev2.record(ms)
+        s["mix_ev"] = ev2
+
     def p_attn_a(self, r: int, s: dict, L: int) -> None:
         EA.attn_a(self.lw[r][L]["AW"], s["ws"], s["a"], s["pos"])
+        self._flush_defer_mix(r, s)
 
     def p_attn_b(self, r: int, s: dict, L: int) -> None:
         EA.attn_b(self.lw[r][L]["AW"], s["caches"][L], s["ws"], s["pos"], insert=self.cfg.insert, pf=s.get("pf"))
@@ -2991,12 +3034,13 @@ class Engine:
             self._tp_wo1(r, s, L, st)
             return
         EA.attn_a(AW, ws, s["a"], s["pos"])
+        self._flush_defer_mix(r, s)
         if (C1_QB_OVERLAP and L in INDEX_LAYERS and s["moe"] == "raw" and s.get("pf") is None and not DBG_SYNC
                 and self.hooks.idx is not None):
             qs = self.__dict__.setdefault("_qb_side", {})
             side = qs.get(r)
             if side is None:
-                side = qs[r] = torch.cuda.Stream(device=self.devs[r])
+                side = qs[r] = torch.cuda.Stream(device=self.devs[r], priority=int(os.environ.get("ENG_SIDE_PRIO", "0")))
             cur = torch.cuda.current_stream()
             ev = torch.cuda.Event()
             ev.record(cur)
@@ -3102,7 +3146,7 @@ class Engine:
         self._split_bd(r, s, k1, s["xm2"], s["a_pre"], lw["sf"], lw["bf"], lw["nf"], s["f"], s["ptok_own"], s["f_pre"],
                        s["f_post"], s["f_comb"], fused=(y, s["X"], s["a_post"], s["a_comb"], lw.get("ff_f"), lw["ff"]),
                        fold=s.pop("fold_y", None),
-                       defer_mix=bool(C128_AG_SEP and "agf_fl" in s and s.get("moe") == "raw"))
+                       defer_mix=bool((C128_AG_SEP or C128_FFN_MIX_IN_MOE) and "agf_fl" in s and s.get("moe") == "raw"))
 
     def c1m(self):
         """ENG_C1_MEGA: the c1mega adapter (fpr/<C1M_PKG, default kernels/c1mega>/c1mega_eng.py), imported and built on first use.
@@ -3213,6 +3257,25 @@ class Engine:
 
     def p_router(self, r: int, s: dict, L: int) -> None:
         lw = self.lw[r][L]
+        if (C128_RTOP_AGW and "agf_fl" in s and s["moe"] == "raw" and not self._agrt(s)
+                and not (C1_RTF and s["R"] <= 32) and s.get("mm_rt") is None):
+            st = self.bk[s["bkey"]]
+            R = s["R"]
+            nc = C128_AGF_NCTA if R <= 128 else max(C128_AGF_NCTA, 12)
+            cur = torch.cuda.current_stream()
+            ev0 = torch.cuda.Event()
+            ev0.record(cur)                         # f ready (the FFN boundary is done)
+            sd = self.side[r] if C128_FFN_MIX_IN_MOE else self.ag_stream[r]
+            with torch.cuda.stream(sd):
+                sd.wait_event(ev0)
+                self.c1x().ag_push_noep(s["f"].view(torch.uint8).view(R, D * 2), r, [x["gf"] for x in st],
+                                        [x["agf_fl"] for x in st], nc)
+                ev_agf = torch.cuda.Event()
+                ev_agf.record(sd)
+            s["agf_ev_noep"] = ev_agf
+            torch.mm(s["f"], lw["gate_w"].t(), out_dtype=torch.float32, out=s["logits"])
+            s["_rtop_agw_nc"] = nc
+            return
         if "agf_fl" in s and s["moe"] == "raw" and not self._agrt(s) and not (C1_RTF and s["R"] <= 32):   # ENG_C128_AGF
             st = self.bk[s["bkey"]]
             R = s["R"]
@@ -3242,7 +3305,7 @@ class Engine:
             _ev0, F_, xn_, R_, fnf_, sc_, bs_, pre_, post_, comb_ = df
             ev_rg = torch.cuda.Event()
             ev_rg.record(torch.cuda.current_stream())
-            ms = self.mix_stream[r]
+            ms = self.mix_stream[r] if C128_AG_SEP else self.side[r]
             with torch.cuda.stream(ms):
                 ms.wait_event(ev_rg)
                 part = s["part_mhc"]
@@ -3298,6 +3361,15 @@ class Engine:
 
     def p_ag(self, r: int, s: dict, L: int, st: list) -> None:
         R = s["R"]
+        nc = s.pop("_rtop_agw_nc", None)
+        if nc is not None:   # R8E ENG_C128_RTOP_AGW: 128-CTA router_top + inline 64-B route_row peer push + single wait for f & route
+            self.c1x().rtop_agw(s["logits"], self.lw[r][L]["gate_b"], 1.5, s["valid"].view(torch.uint8).view(R),
+                                s["ptok_own"], s["ids"], s["wts"], s["route_row"], r, [x["gr"] for x in st],
+                                [x["rt_fl"] for x in st], s["agf_fl"], W * nc, s["rt_fl"], s["rt_ep"], s["rt_tk"])
+            ev_agf = s.pop("agf_ev_noep", None)
+            if ev_agf is not None:
+                torch.cuda.current_stream().wait_event(ev_agf)
+            return
         ev = s.pop("agf_ev", None)
         if ev is not None:   # ENG_C128_AGF: f went in p_router; the routing rows now, then one wait for both pushes
             self.cext.ag_push(s["route_row"], r, [x["gr"] for x in st], [x["agf_fl"] for x in st], s["agf_ep"], self.cfg.ncta)
@@ -3371,6 +3443,16 @@ class Engine:
                 torch.mm(s["hsh"], lw["sw2"].t(), out=s["sh"])
             ev1 = torch.cuda.Event()
             ev1.record(self.side[r])
+            df_ffn = s.pop("_defer_fmix", None) if C128_FFN_MIX_IN_MOE else None
+            if df_ffn is not None:
+                _ev0, F_, xn_, R_, fnf_, sc_, bs_, pre_, post_, comb_ = df_ffn
+                part_ = s["part_mhc"]
+                F_.fmix(xn_[:R_], R_, fnf_, part_, 0)
+                F_.fb_mix(part_, R_, sc_, bs_, self.mcfg.norm_eps, self.mcfg.hc_eps, self.mcfg.hc_iters,
+                          pre_[:R_], post_[:R_], comb_[:R_])
+                ev_fm = torch.cuda.Event()
+                ev_fm.record(self.side[r])
+                s["mix_ev"] = ev_fm
         gx = e
         if use_v4:   # moe_v4 drop-in (decode buckets): its route2r
                      # (pair lists) feeds its GEMMs; prepr5 / combine
@@ -3388,7 +3470,7 @@ class Engine:
             s["rstat"][L, 1:].add_(1)
         if r == 0 and L == 0 and s["moe"] == "raw" and s["R"] in (64, 96, 128, 256, 320) and not s.get("_r6_logged"):
             s["_r6_logged"] = True
-            self.log(f"R6_PATH R={s['R']} Tall={Tall}: x2={x2} g2={MOE_X2_G2} w8g2={MOE_X2_W8G2} agf={'agf_fl' in s} rsl={'rs_lb128' in s} rsf_mhc={C128_RSF_MHC} qov={q_ov} qkv8={EA._a8_dec(lw['AW'], s, 'qkv')} qb8={EA._a8_dec(lw['AW'], s, 'q_b')} woa8={EA._a8_dec(lw['AW'], s, 'wo_a')} wob8={EA._a8_dec(lw['AW'], s, 'wo_b')}")
+            self.log(f"R6_PATH R={s['R']} Tall={Tall}: x2={x2} g2={MOE_X2_G2} w8g2={MOE_X2_W8G2} agf={'agf_fl' in s} rtop_agw={C128_RTOP_AGW} attn_md={C128_ATTN_MIX_DEFER} rsl={'rs_lb128' in s} rsf_mhc={C128_RSF_MHC} qov={q_ov} qkv8={EA._a8_dec(lw['AW'], s, 'qkv')} qb8={EA._a8_dec(lw['AW'], s, 'q_b')} woa8={EA._a8_dec(lw['AW'], s, 'wo_a')} wob8={EA._a8_dec(lw['AW'], s, 'wo_b')}")
         if x2:
             if "x2ctr" not in s:   # queue counters (left zeroed by the kernel); per-32 token scales (slots x 160 floats) in
                 s["x2ctr"] = torch.zeros(4, dtype=torch.int32, device=s["dev"])   # the img buffer's unused second half
@@ -3587,7 +3669,8 @@ class Engine:
                            ("ENG_MOE_X2_G2_FIXED", "X2_G2_FIXED"), ("ENG_MOE_X2_G2_FSCALE", "X2_G2_FSCALE"),
                            ("ENG_MOE_X2_G2_MAXN", "X2_G2_MAXN"), ("ENG_MOE_X2_G2_PS", "X2_G2_PS"),
                            ("ENG_MOE_X2_G1_PTH128", "X2_G1_PTH128"), ("ENG_MOE_X2_G1_CREG", "X2_G1_CREG"),
-                           ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR")):
+                           ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR"),
+                           ("ENG_MOE_X2_G2_NOINL_HI", "X2_G2_NOINL_HI")):
                 v = os.environ.get(ek, "").strip()
                 if v:
                     d[dk] = v
@@ -3714,19 +3797,22 @@ class Engine:
     def p_rs(self, r: int, s: dict, L: int, st: list) -> None:
         if C1_L2PF and L + 1 in self.layers:
             self._pf_issue(r, s, L + 1, "qkv")
+        if L == 1 and s.pop("_eg_split_l1", False) and self.hooks.engram is not None:
+            self.hooks.engram[r].prepare(s["R"], stream=self.estream[r], layers=(1,), do_hash=False)
         if C1_COMM and s["moe"] == "raw":
             x = self.c1x()
             if "rs_lb128" in s:   # ENG_C128_RSL: combine + push + poll + sum, one kernel per rank
                 nxt = L + 1
+                rs_grid = min(C128_RSL_GRID, 132) if s["R"] <= 128 else C128_RSL_GRID
                 if (C128_RSF_MHC and MHCF and self.mhcf is not None and hasattr(self.mhcf, "frow_rsl")
                         and hasattr(x, "rs_cpushl_push") and nxt in self.layers and nxt not in ENGRAM_LAYERS
                         and s["R"] <= 320 and self.lw[r][nxt].get("fa_f") is not None):
                     x.rs_cpushl_push(s["Y"], s["slotmap"], s["sh"], s["R"], r, [y["rs_lb128"] for y in st],
-                                     s["rs_ltk128"], s["gr"], C128_RSL_GRID)
+                                     s["rs_ltk128"], s["gr"], rs_grid)
                     s["fold_rsl"] = (s["Y"], s["slotmap"], s["sh"], s["rs_lb128"], s["rs_ltk128"], s["gr"], r)
                     return
                 x.rs_cpushl(s["Y"], s["slotmap"], s["sh"], s["R"], r, [y["rs_lb128"] for y in st], s["rs_ltk128"],
-                            s["moe_out"], s["gr"], C128_RSL_GRID)
+                            s["moe_out"], s["gr"], rs_grid)
                 return
             if C1_RSL and C1_RSC and s["R"] <= C1_FMAXR and "rs_lb" in s:   # ENG_C1_RSL: combine + push + poll + sum
                 x.rs_cpushl(s["Y"], s["slotmap"], s["sh"], s["R"], r, [y["rs_lb"] for y in st], s["rs_ltk"],

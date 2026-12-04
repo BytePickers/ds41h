@@ -72,6 +72,9 @@
 #ifndef X2_EARLY_ARR
 #define X2_EARLY_ARR 0  // R8: arrive on empty mbar right after wg_wait<0>() before final fold (when !X2_ASC / X2_G2_FIXED)
 #endif
+#ifndef X2_G2_NOINL_HI
+#define X2_G2_NOINL_HI 0  // R8E: __noinline__ run_item_w8g2 for N >= thresh (1 -> 40, or >=8 -> N>=X2_G2_NOINL_HI; cuts k_mx<2> spills!)
+#endif
 #ifndef X2_GQ8_FAST
 #define X2_GQ8_FAST 1  // R8: k_gather_q8 skips tok<0 padding zero-writes (inv=0, img only holds finite e4m3) + st_cs_v4
 #endif
@@ -1581,8 +1584,8 @@ __device__ __forceinline__ void stage_w8g2(const Args<2>& a, const char* st, int
   }
 }
 template <int N>
-__device__ __forceinline__ void run_item_w8g2(const Args<2>& a, char* ring, uint64_t* full, uint64_t* empty, long& it,
-                                              const Hdr h0, int c, int t, const char* slots, char* stgb) {
+__device__ __forceinline__ void run_item_w8g2_impl(const Args<2>& a, char* ring, uint64_t* full, uint64_t* empty, long& it,
+                                                   const Hdr h0, int c, int t, const char* slots, char* stgb) {
   using C = Cfg<2>;
   using L = Lay<2>;
   constexpr int CH = C::ch(N), NCH = C::KB / CH;
@@ -1628,6 +1631,18 @@ __device__ __forceinline__ void run_item_w8g2(const Args<2>& a, char* ring, uint
         *(uint4*)dp_ = v_;
     }
   }
+}
+template <int N>
+__device__ __noinline__ void run_item_w8g2_noinl(const Args<2>& a, char* ring, uint64_t* full, uint64_t* empty, long& it,
+                                                 const Hdr h0, int c, int t, const char* slots, char* stgb) {
+  run_item_w8g2_impl<N>(a, ring, full, empty, it, h0, c, t, slots, stgb);
+}
+template <int N>
+__device__ __forceinline__ void run_item_w8g2(const Args<2>& a, char* ring, uint64_t* full, uint64_t* empty, long& it,
+                                              const Hdr h0, int c, int t, const char* slots, char* stgb) {
+  constexpr int thr = (X2_G2_NOINL_HI == 1) ? 40 : X2_G2_NOINL_HI;
+  if constexpr (thr > 0 && N >= thr) run_item_w8g2_noinl<N>(a, ring, full, empty, it, h0, c, t, slots, stgb);
+  else run_item_w8g2_impl<N>(a, ring, full, empty, it, h0, c, t, slots, stgb);
 }
 
 template <int MODE>
@@ -2066,7 +2081,7 @@ void gather_q8(torch::Tensor ecs, torch::Tensor counts, torch::Tensor img8, int6
   const int64_t soff = qoff + (((T * D) + 127) & ~127LL);
   char* qtok = (char*)img8.data_ptr() + qoff;
   float* stok = (float*)((char*)img8.data_ptr() + soff);
-  k_gather_q8<<<grid > 0 ? (int)grid : 4 * sms, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  k_gather_q8<<<grid > 0 ? (int)grid : 2 * sms, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       qtok, stok, (EC*)ecs.data_ptr(), counts.data_ptr<int>(), (char*)img8.data_ptr());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

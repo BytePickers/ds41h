@@ -459,6 +459,12 @@ __device__ __forceinline__ uint4 ld_cs_v4(const void* p) {
 __device__ __forceinline__ void st_wt_v4(void* p, uint4 v) {
   asm volatile("st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
+__device__ __forceinline__ void st_cs_v4(void* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+__device__ __forceinline__ void st_wt_u32(void* p, unsigned v) {
+  asm volatile("st.global.wt.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
 __device__ __forceinline__ uint4 combine16(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                            const __nv_bfloat16* __restrict__ sh, int t, int H, int d0) {
   int sl[6];
@@ -565,8 +571,8 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __r
   const int par = (int)par_s, per = H / 8, n16 = R * per;
   if (gridDim.x >= (W - 1) && (gridDim.x % (W - 1)) == 0) {
     const int nc = gridDim.x / (W - 1);
-    const int d = 1 + (blockIdx.x / nc);
-    const int b = blockIdx.x % nc;
+    const int d = 1 + (blockIdx.x % (W - 1));
+    const int b = blockIdx.x / (W - 1);
     const int s = (rank + d) % W;
     uint4* dst = (uint4*)(p.buf[s] + ((size_t)(par * W + rank) * R) * H);
     const int nth = nc * THR, tid = b * THR + threadIdx.x;
@@ -595,6 +601,138 @@ __global__ void __launch_bounds__(THR) k_rs_cpushl_push(const __nv_bfloat16* __r
   }
   __syncthreads();
   if (threadIdx.x == 0) tick[blockIdx.x] += 1u;
+}
+// R8E: epoch-free unrolled ld.cs + st.wt AG push of f rows (bit-exact; waits for k_frow PDL before reading src!)
+__global__ void __launch_bounds__(THR) k_ag_push_noep(const uint4* __restrict__ src, int R, int RB, int rank, Peers p) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const int n16 = R * RB / 16, nc = gridDim.x / W, s = (rank + 1 + blockIdx.x / nc) % W, b = blockIdx.x % nc;
+  uint4* dst = (uint4*)(p.buf[s] + (size_t)rank * R * RB);
+  const bool is_peer = (s != rank);
+  int i = b * THR + threadIdx.x;
+  const int st = nc * THR;
+  for (; i + 3 * st < n16; i += 4 * st) {
+    uint4 v0 = ld_cs_v4(src + i);
+    uint4 v1 = ld_cs_v4(src + i + st);
+    uint4 v2 = ld_cs_v4(src + i + 2 * st);
+    uint4 v3 = ld_cs_v4(src + i + 3 * st);
+    if (is_peer) {
+      st_wt_v4(dst + i, v0);
+      st_wt_v4(dst + i + st, v1);
+      st_wt_v4(dst + i + 2 * st, v2);
+      st_wt_v4(dst + i + 3 * st, v3);
+    } else {
+      st_cs_v4(dst + i, v0);
+      st_cs_v4(dst + i + st, v1);
+      st_cs_v4(dst + i + 2 * st, v2);
+      st_cs_v4(dst + i + 3 * st, v3);
+    }
+  }
+  for (; i < n16; i += st) {
+    uint4 v = ld_cs_v4(src + i);
+    if (is_peer) st_wt_v4(dst + i, v);
+    else st_cs_v4(dst + i, v);
+  }
+  fence_sys();
+  __syncthreads();
+  if (threadIdx.x == 0) red_release_sys(p.flag[s], 1u);
+}
+
+// R8E: fused C128 router_top_pack3 (4 warps/CTA = 32 CTAs at R=128, zero SM contention!) + inline 64-B route_row peer push + single wait for both f and route_row (bit-exact; NO early launch_dependents!)
+__global__ void __launch_bounds__(128) k_rtop_agw(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                  float route_scale, const unsigned char* __restrict__ vmask,
+                                                  const int* __restrict__ ptok_in, int* __restrict__ ids,
+                                                  float* __restrict__ wts, unsigned* __restrict__ rrow, int R, int rank,
+                                                  Peers p2, const unsigned* my_agf_fl, unsigned agf_signals,
+                                                  const unsigned* my_rt_fl, unsigned* rt_ep, unsigned* ticket) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 4 + warp;
+  if (row < R) {
+    float sc[12], sel[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) {
+      const int e = i * 32 + lane;
+      const float x = logits[(size_t)row * NEXP + e];
+      sc[i] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
+      sel[i] = sc[i] + bias[e];
+    }
+    float pick[6];
+    int pid[6];
+    unsigned taken = 0;
+#pragma unroll
+    for (int r = 0; r < 6; ++r) {
+      float bv = -INFINITY;
+      int bi = 1 << 30;
+#pragma unroll
+      for (int i = 0; i < 12; ++i)
+        if (!((taken >> i) & 1) && sel[i] > bv) bv = sel[i], bi = i * 32 + lane;
+#pragma unroll
+      for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+      }
+      pid[r] = bi;
+      if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+      float s_r = 0.f;
+#pragma unroll
+      for (int i = 0; i < 12; ++i)
+        if (i * 32 + lane == bi) s_r = sc[i];
+      pick[r] = __shfl_sync(0xffffffffu, s_r, bi & 31);
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int r = 0; r < 6; ++r) sum += pick[r];
+    const bool real = vmask[row] != 0;
+    unsigned word = 0u;
+    int myid = 0;
+    float mywt = 0.f;
+#pragma unroll
+    for (int r = 0; r < 6; ++r) {
+      if (lane == r) myid = pid[r], mywt = pick[r] / (sum + 1e-20f) * route_scale;
+      if (lane == 6 + r) mywt = pick[r] / (sum + 1e-20f) * route_scale;
+    }
+    if (!real) word = lane < 6 ? 0xFFFFFFFFu : 0u;
+    else if (lane < 6) word = (unsigned)myid;
+    else if (lane < 12) word = __float_as_uint(mywt);
+    else if (lane == 12) word = (unsigned)ptok_in[row];
+    if (lane < 16) {
+      rrow[(size_t)row * 16 + lane] = word;
+#pragma unroll
+      for (int d = 1; d <= W; ++d) {
+        const int s = (rank + d) % W;
+        unsigned* d2 = (unsigned*)(p2.buf[s] + ((size_t)rank * R + row) * 64);
+        if (s != rank) st_wt_u32(d2 + lane, word);
+        else d2[lane] = word;
+      }
+    }
+    if (lane < 6) {
+      ids[row * 6 + lane] = myid;
+      wts[row * 6 + lane] = mywt;
+    }
+  }
+  fence_sys();
+  __syncthreads();
+  __shared__ int is_last;
+  if (threadIdx.x == 0) {
+    __threadfence();
+    is_last = ((atomicAdd(ticket, 1u) % gridDim.x) == gridDim.x - 1) ? 1 : 0;
+  }
+  __syncthreads();
+  if (!is_last) return;
+  if (warp == 0) {
+    __threadfence();
+    // Only the SINGLE last CTA per rank signals all 4 peers (4 NVLink atomics total!)
+    if (lane < W) red_release_sys(p2.flag[lane], 1u);
+    __syncwarp();
+    if (lane == 0) {
+      const unsigned ep = atomicAdd(rt_ep, 1u) + 1u;
+      const unsigned t_f = ep * agf_signals;
+      const unsigned t_r = ep * (unsigned)W;
+      while ((int)(ld_acquire_sys(my_agf_fl) - t_f) < 0) __nanosleep(32);
+      while ((int)(ld_acquire_sys(my_rt_fl)  - t_r) < 0) __nanosleep(32);
+    }
+  }
 }
 // ---- c1l building block: lamport ALL-reduce of NR fp32 rows [NR, 5120]. Every
 // rank pushes its partial rows to every peer's slots [2][W][NR][5120] (sentinel -0.0, a -0.0 partial travels as +0.0),
@@ -993,8 +1131,68 @@ void rs_cpushl_push(torch::Tensor Y, torch::Tensor slotmap, torch::Tensor sh, in
                (const unsigned char*)gr.data_ptr()),
       "comm_c1 rs_cpushl_push");
 }
+void ag_push_noep(torch::Tensor src, int64_t rank, std::vector<torch::Tensor> bufs,
+                  std::vector<torch::Tensor> flags, int64_t ncta) {
+  const int R = (int)src.size(0), RB = (int)(src.numel() / src.size(0) * src.element_size());
+  TORCH_CHECK(RB % 16 == 0 && bufs.size() == (size_t)spc1::W && flags.size() == (size_t)spc1::W, "ag_push_noep: shapes");
+  spc1::Peers p;
+  for (int s = 0; s < spc1::W; ++s) p.buf[s] = (char*)bufs[s].data_ptr(), p.flag[s] = (unsigned*)flags[s].data_ptr();
+  const FprCall c = pyc(src, rank);
+  chk(launch_c(c.stream, spc1::k_ag_push_noep, (int)ncta * spc1::W, spc1::THR, (const uint4*)src.data_ptr(), R, RB, (int)rank, p),
+      "comm_c1 ag_push_noep");
+}
+void rtop_agw(torch::Tensor logits, torch::Tensor bias, double route_scale, torch::Tensor valid, torch::Tensor ptok,
+              torch::Tensor ids, torch::Tensor wts, torch::Tensor rrow, int64_t rank, std::vector<torch::Tensor> bufs2,
+              std::vector<torch::Tensor> rt_flags, torch::Tensor my_agf_fl, int64_t agf_signals, torch::Tensor my_rt_fl,
+              torch::Tensor rt_ep, torch::Tensor ticket) {
+  const int R = (int)logits.size(0);
+  TORCH_CHECK(logits.size(1) == spc1::NEXP && logits.dtype() == torch::kFloat32 && logits.is_contiguous() &&
+                  bias.numel() == spc1::NEXP && bias.dtype() == torch::kFloat32 && valid.numel() >= R && ptok.numel() >= R &&
+                  ids.numel() >= R * 6 && wts.numel() >= R * 6 && rrow.numel() >= R * 64 &&
+                  bufs2.size() == (size_t)spc1::W && rt_flags.size() == (size_t)spc1::W && ticket.numel() >= 1,
+              "rtop_agw: shapes");
+  spc1::Peers p2;
+  for (int s = 0; s < spc1::W; ++s) p2.buf[s] = (char*)bufs2[s].data_ptr(), p2.flag[s] = (unsigned*)rt_flags[s].data_ptr();
+  const FprCall c = pyc(logits, rank);
+  chk(launch_c(c.stream, spc1::k_rtop_agw, (R + 3) / 4, 128, logits.data_ptr<float>(), bias.data_ptr<float>(), (float)route_scale,
+               (const unsigned char*)valid.data_ptr(), ptok.data_ptr<int>(), ids.data_ptr<int>(), wts.data_ptr<float>(),
+               (unsigned*)rrow.data_ptr(), R, (int)rank, p2, (const unsigned*)my_agf_fl.data_ptr(), (unsigned)agf_signals,
+               (const unsigned*)my_rt_fl.data_ptr(), (unsigned*)rt_ep.data_ptr(), (unsigned*)ticket.data_ptr()),
+      "comm_c1 rtop_agw");
+}
+
+// R8E: fused embed gather + 4-way HC broadcast (+ optional int32 token copy for Engram), 100% bit-exact
+__global__ void __launch_bounds__(256) k_embed_hc4(const uint4* __restrict__ emb, const long long* __restrict__ tok,
+                                                   uint4* __restrict__ res0, int* __restrict__ ids32, int R) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  constexpr int PER8 = 5120 / 8;  // 640 uint4 per row
+  const int r = blockIdx.x, t = threadIdx.x;
+  const long long id = tok[r];
+  if (ids32 && t == 0) ids32[r] = (int)id;
+  const uint4* src = emb + (size_t)id * PER8;
+  uint4* dst = res0 + (size_t)r * 4 * PER8;
+  for (int i = t; i < PER8; i += 256) {
+    const uint4 v = src[i];
+    dst[i] = v;
+    dst[PER8 + i] = v;
+    dst[2 * PER8 + i] = v;
+    dst[3 * PER8 + i] = v;
+  }
+}
 
 // (not in the C table: the engine does not call it)
+void embed_hc4(torch::Tensor emb, torch::Tensor tok, torch::Tensor res0, torch::Tensor ids32) {
+  const int R = (int)tok.size(0);
+  TORCH_CHECK(emb.is_contiguous() && emb.dtype() == torch::kBFloat16 && emb.size(1) == 5120 &&
+              tok.is_contiguous() && tok.dtype() == torch::kInt64 &&
+              res0.is_contiguous() && res0.dtype() == torch::kBFloat16 && res0.size(0) >= R &&
+              res0.size(1) == 4 && res0.size(2) == 5120, "embed_hc4: shapes");
+  int* ids_p = (ids32.defined() && ids32.numel() >= R) ? ids32.data_ptr<int>() : nullptr;
+  const FprCall c = pyc(res0, 0);
+  chk(launch_c(c.stream, k_embed_hc4, R, 256, (const uint4*)emb.data_ptr(), (const long long*)tok.data_ptr(),
+               (uint4*)res0.data_ptr(), ids_p, R), "comm_c1 embed_hc4");
+}
+
 void arl(torch::Tensor part, int64_t rank, std::vector<torch::Tensor> lbufs, torch::Tensor tick, torch::Tensor y, int64_t grid) {
   const int NR = (int)part.size(0);
   TORCH_CHECK(part.size(1) == 5120 && part.dtype() == torch::kFloat32 && part.is_contiguous() && y.dtype() == torch::kBFloat16 &&
@@ -1045,10 +1243,13 @@ __attribute__((visibility("default"))) const FprExtTable* fpr_comm_c1_table(void
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("embed_hc4", &embed_hc4);
   m.def("arl", &arl);
   m.def("tp_rsl", &tp_rsl);
   m.def("rs_cpushl", &rs_cpushl);
   m.def("rs_cpushl_push", &rs_cpushl_push);
+  m.def("ag_push_noep", &ag_push_noep);
+  m.def("rtop_agw", &rtop_agw);
   m.def("tp_scatter", &tp_scatter);
   m.def("tp_rs", &tp_rs);
   m.def("tp_rs_sum", &tp_rs_sum);

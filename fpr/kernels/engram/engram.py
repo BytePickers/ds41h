@@ -886,17 +886,20 @@ class EngramPhys:
                 torch.mm(x, self.wbf[l].t(), out=y)
         return y
 
-    def prepare(self, T: int, stream: torch.cuda.Stream | None = None, impl: str | None = None):
-        """Side work of the step (token-id dependent only): hash, both gathers, both wkv. Records one event per layer.
+    def prepare(self, T: int, stream: torch.cuda.Stream | None = None, impl: str | None = None,
+                layers=(0, 1), do_hash: bool = True):
+        """Side work of the step (token-id dependent only): hash, gathers, wkv. Records one event per layer.
         Fixed sizes, no host sync: CUDA-graph capturable per row bucket."""
-        self.kv_idx = [None, None]
+        if do_hash:
+            self.kv_idx = [None, None]
         st = stream or torch.cuda.current_stream(self.dev)
         if stream is not None:
             stream.wait_stream(torch.cuda.current_stream(self.dev))
         with torch.cuda.stream(st):
-            self._resolve_starts()
-            self.run_hash(T)
-            for l in range(2):  # layer 1 first: its event (what layer 1's inject waits for) covers half the side work
+            if do_hash:
+                self._resolve_starts()
+                self.run_hash(T)
+            for l in layers:  # layer 1 first: its event (what layer 1's inject waits for) covers half the side work
                 self.run_gather(T, (l,))
                 self.run_wkv(l, T, impl)
                 self.ev[l].record(st)

@@ -163,7 +163,8 @@ def x2_ext():
                        ("ENG_MOE_X2_G2_FIXED", "X2_G2_FIXED"), ("ENG_MOE_X2_G2_FSCALE", "X2_G2_FSCALE"),
                        ("ENG_MOE_X2_G2_MAXN", "X2_G2_MAXN"), ("ENG_MOE_X2_G2_PS", "X2_G2_PS"),
                        ("ENG_MOE_X2_G1_PTH128", "X2_G1_PTH128"), ("ENG_MOE_X2_G1_CREG", "X2_G1_CREG"),
-                       ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR")):
+                       ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR"),
+                       ("ENG_MOE_X2_G2_NOINL_HI", "X2_G2_NOINL_HI")):
             v = os.environ.get(ek, "").strip()
             if v:
                 d[dk] = v
@@ -671,15 +672,23 @@ class DraftRank:
         """The kernels/moe_v4 drop-in: its route2 (pair items in t2) + prepr6 + its GEMMs,
         the shared expert on a side stream (forked before route2, joined before combine). H, Y bit-identical."""
         e4, r4 = v4_ext()
+        use_x2 = HSD_MOE_X2 and 192 <= Tall <= 1365
+        xm = x2_ext() if use_x2 else None
+        q_ov = bool(use_x2 and os.environ.get("ENG_MOE_X2_QOVERLAP", "0") == "1" and hasattr(xm, "quant_tok"))
         if self.sh_stream is None:
             assert int(r4.route2_max_ec(Tall)) <= m["max_ec"] and int(r4.route2_scratch_ints()) <= m["rts"].numel(), \
                 "moe_v4 route2 needs larger tables"
-            self.sh_stream = torch.cuda.Stream(device=self.dev)
+            self.sh_stream = torch.cuda.Stream(device=self.dev, priority=int(os.environ.get("ENG_SIDE_PRIO", "0")))
         cur = torch.cuda.current_stream()
         ev = torch.cuda.Event()
         ev.record(cur)
         self.sh_stream.wait_event(ev)
+        ev_qt = None
         with torch.cuda.stream(self.sh_stream):
+            if q_ov:
+                xm.quant_tok(fall, m["img"])
+                ev_qt = torch.cuda.Event()
+                ev_qt.record(self.sh_stream)
             torch.mm(fall, B["sw13"].t(), out=m["gu"])
             e4.swiglu(m["gu"], m["hsh"])
             torch.mm(m["hsh"], B["sw2"].t(), out=m["sh"])
@@ -689,12 +698,15 @@ class DraftRank:
             r4.route2r(rows, Tall, m["ecs"], m["t1"], m["t2"], m["counts"], m["slotmap"], m["rts"], m["sms"])
         else:
             r4.route2(ids, wts, Tall, m["ecs"], m["t1"], m["t2"], m["counts"], m["slotmap"], m["rts"], m["sms"], m["empty_f"])
-        if HSD_MOE_X2 and 192 <= Tall <= 1365:
-            xm = x2_ext()
+        if use_x2:
             asc = m["x2ctr"].view(torch.float32)
             hnsl = m["himg"].numel() // 1152
             hsc = m["himg"][hnsl * 576: hnsl * 576 + hnsl * 80].view(torch.float32) if os.environ.get("ENG_MOE_X2_W8G2", "0") == "1" else asc
-            xm.gather_w8(fall, m["ecs"], m["counts"], m["img"], asc, 0)
+            if q_ov:
+                cur.wait_event(ev_qt)
+                xm.gather_q8(m["ecs"], m["counts"], m["img"], Tall, 0)
+            else:
+                xm.gather_w8(fall, m["ecs"], m["counts"], m["img"], asc, 0)
             xm.gemm1(B["w13"], B["s13"], m["ecs"], m["counts"], m["img"], m["himg"], m["x2ctr"], asc, hsc, 0)
             xm.gemm2(B["w2"], B["s2"], m["ecs"], m["counts"], m["himg"], m["Y"], m["x2ctr"], hsc, 0)
         else:
