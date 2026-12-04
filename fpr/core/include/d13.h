@@ -23,6 +23,7 @@ struct Config {                        // what d13.py reads from the engine / it
   int64_t largest_bucket = 320;        // eng.cfg.buckets[-1]
   int64_t graph_max_ctx = 262144;      // engine.GRAPH_MAX_CTX
   int64_t k1 = 4;                      // d13.K1
+  int64_t lane_k1 = 0;                 // FPR_C1_KMAX: 1 + k_max when C1 wide lane is active (0: off)
   int64_t delta_cap = 65536;           // d13.DELTA_CAP
   bool fb_reuse = true;                // d13.FB_REUSE (ENG_D13_FB_REUSE, default 1)
   int64_t scratch[W] = {0, 0, 0, 0};   // rx[r].scratch = pools[r].scratch_window_page * 32

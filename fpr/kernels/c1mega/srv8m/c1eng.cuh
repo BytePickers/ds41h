@@ -9,8 +9,11 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
+#ifndef C1M_NRM
+#define C1M_NRM 4
+#endif
 namespace c1eg {
-constexpr int NRM = 4, HC = 4, D = 5120, CTH = 256, NCTA = 132, W = 4;
+constexpr int NRM = C1M_NRM, HC = 4, D = 5120, CTH = 256, NCTA = 132, W = 4;
 enum { EG_P = 0, EG_N = 4 };
 
 struct EngArgs {

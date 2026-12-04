@@ -854,4 +854,4 @@ class HSDT(HS.HSD):
         HS._out_glue[(n,)](self.by_slot[r], self.by_slot[r].stride(0), st.last, st.draft_tokens, st.draft_tokens.stride(0),
                            tb["g_dslot"], g["gns"], n, r * Dp, Dp, tb["seq_of_d"], self.next_ids[r],
                            self.next_ids[r].stride(0), self.num_emitted[r], MAXS1=self.max_seqs + 1, K=k,
-                           KP=triton.next_power_of_2(k + 1), num_warps=1)
+                           KP=triton.next_power_of_2(self.by_slot[r].shape[1]), num_warps=1)

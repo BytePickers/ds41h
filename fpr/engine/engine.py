@@ -5462,7 +5462,10 @@ class Hooks:
     def hsd_key(self):
         c = getattr(self.hsd, "cur", None) if self.hsd is not None else None
         # + HSD's per-step graph variant (cur.gvar; kernels/hsdtail/hsdt_c1d.py: the c1d owner; none on HSD / HSDT)
-        return None if c is None or not self.hsd_on else (c.S_pad, c.D_pad, getattr(c, "NT", None)) + tuple(getattr(c, "gvar", ()))
+        if c is None or not self.hsd_on:
+            return None
+        lane_tag = (("lane", self.hsd.k),) if getattr(self.hsd, "_is_c1_lane", False) else ()
+        return (c.S_pad, c.D_pad, getattr(c, "NT", None)) + tuple(getattr(c, "gvar", ())) + lane_tag
 
     def hsd_graph_ok(self, R: int) -> bool:
         """HSD inside the decode graph of bucket R: HSD active this step, its bucket = the engine's (S_pad == R), no

@@ -85,8 +85,9 @@ class C1Mega:
         assert self.amode in (1, 2, 3) and set(self.b16) <= {"wqkv", "wo_a", "wo_b", "sh", "sh1", "sh2", "qb8", "woa8", "wob8"}, (amode, b16)
         assert not ({"wo_a", "woa8"} <= set(self.b16) or {"wo_b", "wob8"} <= set(self.b16)), ("wo_a / wo_b: ONE source", self.b16)
         self.X = ext()
-        # the build's row maximum (C1M_NRM; k = 5 study builds: 6) and counter count: the scratch is sized by them
+        # the build's row maximum (C1M_NRM; k = 5: 6, k = 7: 8) and counter count: the scratch is sized by them
         self.NRM = int(getattr(self.X, "nrm", lambda: NRM)())
+        self.nr = self.NRM
         self.CN = int(getattr(self.X, "cnt_n", lambda: 80)())
         self.lam = int(getattr(self.X, "lamport", lambda: 0)())
         self.a8c = int(getattr(self.X, "a8c", lambda: 0)())
@@ -142,10 +143,10 @@ class C1Mega:
         if not self.runs:
             return None
         s0 = st[0]
-        if s0["R"] != NRM or s0.get("pf") is not None or s0.get("cp_on") or s0.get("moe") != "raw" or s0.get("lvl", 0):
+        if s0["R"] != self.NRM or s0.get("pf") is not None or s0.get("cp_on") or s0.get("moe") != "raw" or s0.get("lvl", 0):
             return None
         act = [r for r, sb in enumerate(batches) if sb.n_rows > 0]
-        if len(act) != 1 or batches[act[0]].n_rows > NRM:
+        if len(act) != 1 or batches[act[0]].n_rows > self.NRM:
             return None
         return act[0]
 

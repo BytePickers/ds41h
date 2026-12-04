@@ -24,8 +24,11 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+#ifndef C1M_NRM
+#define C1M_NRM 4
+#endif
 namespace c1e0 {
-constexpr int NRM = 4, KX = 6144, NO = 25600, NSL = NO / 4, NL = 2;
+constexpr int NRM = C1M_NRM, KX = 6144, NO = 25600, NSL = NO / 4, NL = 2;
 constexpr int KC = 128, NCH = KX / KC, HALF = 16448, TILE_B = 2 * HALF, NTILE = NO / 256;   // packed geometry
 constexpr int UNITS_L = NSL / 128, UNITS = NL * UNITS_L;                                     // 50 per layer, 100
 constexpr int XO = HALF, XST = 272;                       // x rows in the stage: NR x 256 B at XO + n XST (bank shift)

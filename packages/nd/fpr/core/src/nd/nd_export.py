@@ -486,7 +486,7 @@ def _c1m_facts(eng, EM) -> dict:
     a = eng.c1m()
     am = sys.modules.get(type(a).__module__)
     ix = getattr(a, "ix", None)
-    return dict(c1_runs=bool(getattr(a, "runs", None)), c1_nrm=int(getattr(am, "NRM", 4)),
+    return dict(c1_runs=bool(getattr(a, "runs", None)), c1_nrm=int(getattr(a, "NRM", getattr(am, "NRM", 4))),
                 c1_ab=bool(getattr(EM, "C1_MEGA_AB", None)), c1_e0=bool(ix is not None and getattr(ix, "e0_on", False)))
 
 

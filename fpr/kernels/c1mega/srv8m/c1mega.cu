@@ -96,7 +96,7 @@ typedef __nv_bfloat16 bf16;
 #endif
 constexpr int D = 5120, HC = 4, NE = C1M_NE, TOPK = C1M_TOPK, IR = 576, W = 4, NRM = C1M_NRM, NCTA = 132;
 constexpr int WIN = C1M_WIN, TKA = C1M_TKA, NEW = (NE + 31) / 32;   // NEW: 32-bit words / lanes per expert set
-static_assert(NE % 32 == 0 && NE <= 1024 && TOPK >= 1 && TOPK <= 8 && NRM >= 4 && NRM <= 6 && WIN >= 1 && WIN <= 256, "shape knobs");
+static_assert(NE % 32 == 0 && NE <= 1024 && TOPK >= 1 && TOPK <= 8 && NRM >= 4 && NRM <= 8 && WIN >= 1 && WIN <= 256, "shape knobs");
 // -DC1M_NRM=6: up to 6 real rows. Rows 4, 5 on the service CTAs 128, 129 as a
 // second pass (q_b keeps its 4 tiles per worker: NWK stays 128); a larger stage (the routed GEMM2 stage holds the h image of
 // NRM rows) and a shallower ring (one 10 KB activation image row per row): STAGE 22528, NS 5. NRM = 4: the code as it was
@@ -120,7 +120,7 @@ __device__ __forceinline__ unsigned xrc_of(int w) {
   return 1u + (unsigned)((NCWX - NCW) / NCW) + (w < (NCWX - NCW) % NCW ? 1u : 0u);
 }
 #ifndef C1M_STAGEF   // (tests: -DC1M_STAGEF=22528 = the NRM 6 ring's stage at NRM 4)
-#define C1M_STAGEF (C1M_NRM <= 4 ? 20480 : C1M_NRM == 5 ? 21504 : 22528)
+#define C1M_STAGEF (C1M_NRM <= 4 ? 20480 : C1M_NRM == 5 ? 21504 : C1M_NRM == 6 ? 22528 : C1M_NRM == 7 ? 23552 : 24576)
 #endif
 constexpr int NSMAX = 8, STAGE = C1M_STAGEF;   // multiple of 1024 (128B-swizzled TMA boxes)
 static_assert(STAGE % 1024 == 0 && STAGE >= 20480, "stage");
@@ -141,7 +141,7 @@ constexpr int AK = 32, ANCH = (KVR + AK - 1) / AK;  // FULL: attention key chunk
 // counters (unsigned [C_N], monotonic; targets scale with the CTA's call index)
 enum { C_Z = 0, C_SS = 1, C_RT = 2, C_SH = 3, C_SSA = 4, C_MIXA = 5, C_QA = 6, C_QB = 7, C_SHT = 8, C_H = 48, C_O = C_H + MAXX,
        C_AT = C_O + 1, C_MIXF = C_AT + NRM, C_INS = C_MIXF + 1, C_MXA = C_INS + 1, C_MXG = 47, C_N = C_MXA + 1 };
-static_assert(NRM != 4 || (C_O == 72 && C_AT == 73 && C_MIXF == 77 && C_INS == 78 && C_MXA == 79 && C_N == 80), "counters");   // C_MXA / C_MXG: the boundary slices'
+static_assert(NRM != 4 || TOPK != 6 || (C_O == 72 && C_AT == 73 && C_MIXF == 77 && C_INS == 78 && C_MXA == 79 && C_N == 80), "counters");   // C_MXA / C_MXG: the boundary slices'
 // mix partials (A1 / G), arrived after the norm partials' C_SSA / C_SS   // C_INS: the rows' window inserts done (NR per layer, every rank)
 // stage layouts (bytes). TMA boxes of [16 rows x 128 B] with the 128-B swizzle (2 KB each, 1024-B aligned): the 16-B chunk
 // j of box row r lands at chunk j ^ (r & 7).
@@ -999,8 +999,12 @@ struct Smem {
   alignas(16) float xs[NRM][HC][48];
   alignas(16) float wmax[NCW][NRM];
   alignas(16) float rr[NRM];
-  alignas(16) float rt2[4][NRM];     // (C1M_RT1) warps 0-3's partial sums of the CTA's third router row
+#if defined(C1S_RT1T) || defined(C1M_RT1)
+  alignas(16) float rt2[4][NRM];     // (C1M_RT1/C1S_RT1T) warps 0-3's partial sums of the CTA's third router row
+#endif
+#ifdef C1M_RKS
   alignas(16) float fsl[NRM][48];    // (C1M_RKS) this CTA's columns of the normalized f rows
+#endif
   unsigned cpush;                    // (C1M_CPUSH) the consumers' top-k push of this call is done (= ncall)
 #ifdef C1M_PDD
   unsigned short umap[AK];           // (C1M_PDD) this CTA's unit: the staging slot of each top-k key (0xFFFF: invalid)
@@ -1021,11 +1025,10 @@ struct Smem {
   alignas(16) Args args;             // consumers: this layer's arguments
   alignas(16) bf16 ot[16][32];       // attention combine staging (16 heads x 32 dims)
   int m3j[NRM];                      // mode 3: the window index of the new record in each row (-1: none)
-  int m3w[4][NRM];                   // (new insert path) per warp 0..3: its first window entry holding the new slot
+  static constexpr int M3W = (WIN + 31) / 32;
+  int m3w[M3W][NRM];                   // (new insert path) per warp 0..M3W-1: its first window entry holding the new slot
 #ifndef C1M_INS_OLD
-  // the new insert path's window scan is one full-mask ballot per warp
-  // over tid < WIN and m3w has 4 warps: WIN <= 128 only. Larger windows: -DC1M_INS_OLD (WIN-general) until it is generalized
-  static_assert(C1M_WIN <= 128, "the new insert path (m3w[4], full-warp ballots over tid < WIN) needs WIN <= 128: define C1M_INS_OLD");
+  static_assert(C1M_WIN <= 256 && M3W <= C1M_NCW, "the new insert path needs WIN <= 256");
 #endif
   long long xit;                     // (C1M_X16) the ring position the base warps hand to warps 10-17 at C1M_XENTER
   alignas(16) bf16 xinb[NRM][48];    // this CTA's columns of the layer's moe_out: the next layer's A1 input
@@ -1044,10 +1047,10 @@ struct LayCfg {
   // ring stages (FULL: the attention stage takes the SMEM of one); -DC1M_NSF=n: FULL's ring
   // depth (the NR > 4 builds' SMEM: one 10 KB activation row per row; probe of the ring-depth cost at NR = 4)
 #ifndef C1M_NSF
-#define C1M_NSF (C1M_NRM <= 4 ? 7 : C1M_NRM == 5 ? 6 : 5)
+#define C1M_NSF (C1M_NRM <= 4 ? 7 : C1M_NRM == 5 ? 6 : C1M_NRM == 6 ? 5 : (C1M_NE <= 128 ? 4 : 3))
 #endif
-  static constexpr int NS = FULL ? C1M_NSF : (NRM <= 4 && STAGE <= 20480 ? NSMAX : 6);   // (k_layer<false>, NRM 6 / larger stages: 6 fit)
-  static constexpr int ATTX = FULL ? 22528 : 0;  // extra SMEM after the image region (attention scratch)
+  static constexpr int NS = FULL ? C1M_NSF : (NRM <= 4 && STAGE <= 20480 ? NSMAX : (NRM <= 6 ? 6 : 4));
+  static constexpr int ATTX = FULL ? (2 * NRM * NE * 4 > 22528 ? 24576 : 22528) : 0;  // extra SMEM after the image region (attention scratch)
 };
 // file-scope definitions of the phase fragments (headers with the device functions / constants they call), after Args,
 // Smem and the helpers: C1M_HOOKS section 0 (index / Engram phases) and the optional C1M_MOE_DEFS (expert phase)
@@ -1934,9 +1937,9 @@ if constexpr (HX) {   // hook 7: after A2, before A3 (the image = A2's output fo
       const bool push = AMODE(a) == 3 && rank == a.owner;
       const long long slot = (a.do_insert || push) ? __ldg(a.own + n) : -1;
       uint8_t* const rec = reinterpret_cast<uint8_t*>(&S.xs[0][0][0]);   // 576 data + 8 scale bytes
-      if (push && tid < WIN) {   // the window index of the new slot in each row: warp w's first hit (lanes = entries)
+      if (push && w < Smem::M3W) {   // the window index of the new slot in each row: warp w's first hit (lanes = entries)
         for (int i = 0; i < NR; ++i) {
-          const bool hit = slot >= 0 && tid < __ldg(a.sl + i) && (long long)__ldg(a.si + i * a.si_rs + tid) == slot;
+          const bool hit = slot >= 0 && tid < WIN && tid < __ldg(a.sl + i) && (long long)__ldg(a.si + i * a.si_rs + tid) == slot;
           const unsigned bb = __ballot_sync(~0u, hit);
           if (lane == 0) S.m3w[w][i] = bb ? 32 * w + __ffs(bb) - 1 : -1;
         }
@@ -2012,26 +2015,28 @@ if constexpr (HX) {   // hook 7: after A2, before A3 (the image = A2's output fo
         if (tid < W && tid != rank) st_rel_sys(a.rdy[tid] + NCTA + n, ncall);
       }
       if (push) {   // owner push of row n's new record into every peer's staging, at each (row i, window index j)
-        if (slot >= 0 && tid < NR * 37) {
-          const int i = tid / 37, ch = tid % 37;
-          int j = -1;
+        if (slot >= 0) {
+          for (int idx = tid; idx < NR * 37; idx += CTH) {
+            const int i = idx / 37, ch = idx % 37;
+            int j = -1;
 #pragma unroll
-          for (int ww = 3; ww >= 0; --ww)
-            if (S.m3w[ww][i] >= 0) j = S.m3w[ww][i];
-          if (j >= 0) {
-            const long long pg = slot >> a.win_shift, ps = slot & ((1 << a.win_shift) - 1), r = (long long)i * KVR + j;
-            if (ch < 36) {
-              const uint4 x = a.do_insert ? *reinterpret_cast<const uint4*>(rec + 16 * ch)
-                                          : __ldcg((const uint4*)(a.win + pg * a.win_stride + ps * 576) + ch);
+            for (int ww = Smem::M3W - 1; ww >= 0; --ww)
+              if (S.m3w[ww][i] >= 0) j = S.m3w[ww][i];
+            if (j >= 0) {
+              const long long pg = slot >> a.win_shift, ps = slot & ((1 << a.win_shift) - 1), r = (long long)i * KVR + j;
+              if (ch < 36) {
+                const uint4 x = a.do_insert ? *reinterpret_cast<const uint4*>(rec + 16 * ch)
+                                            : __ldcg((const uint4*)(a.win + pg * a.win_stride + ps * 576) + ch);
 #pragma unroll
-              for (int p = 0; p < W; ++p)
-                if (C1M_PUSH_DATA(p, hxl)) *((uint4*)(a.stg[p] + r * STG_R) + ch) = x;
-            } else {
-              const uint2 x = a.do_insert ? *reinterpret_cast<const uint2*>(rec + 576)
-                                          : __ldcg((const uint2*)(a.win + pg * a.win_stride + (576LL << a.win_shift) + ps * 8));
+                for (int p = 0; p < W; ++p)
+                  if (C1M_PUSH_DATA(p, hxl)) *((uint4*)(a.stg[p] + r * STG_R) + ch) = x;
+              } else {
+                const uint2 x = a.do_insert ? *reinterpret_cast<const uint2*>(rec + 576)
+                                            : __ldcg((const uint2*)(a.win + pg * a.win_stride + (576LL << a.win_shift) + ps * 8));
 #pragma unroll
-              for (int p = 0; p < W; ++p)
-                if (C1M_PUSH_DATA(p, hxl)) *(uint2*)(a.stg[p] + r * STG_R + 576) = x;
+                for (int p = 0; p < W; ++p)
+                  if (C1M_PUSH_DATA(p, hxl)) *(uint2*)(a.stg[p] + r * STG_R + 576) = x;
+              }
             }
           }
         }
@@ -3067,14 +3072,13 @@ if constexpr (HX) {
     }
     if constexpr (FULL) {
       waitc(C_MIXA, (unsigned)NR * ncall);
-      const int tq = tid - 128;
-      if (tq >= 0 && tq < NR * 24) {
+      for (int tq = tid - 128; tq >= 0 && tq < NR * 24; tq += (CTH - 128)) {
         const int n = tq / 24, k = tq % 24;
         if (k < 4) S.post[n][k] = __ldcg(a.apost_o + n * 4 + k);
         else if (k < 20) S.comb[n][k - 4] = __ldcg(a.acomb_o + n * 16 + k - 4);
         else S.lag[n][k - 20] = __ldcg(a.apre_o + n * 4 + k - 20);
       }
-      static_assert(!FULL || CTH >= 128 + NRM * 24, "C1S_GPF: mix loads on threads 128..");
+      static_assert(!FULL || CTH > 128, "C1S_GPF: mix loads on threads 128..");
     }
 #endif
     float* mine = a.ar1[rank] + (size_t)par * W * NRM * D;
@@ -3670,7 +3674,7 @@ if constexpr (HX) {
 #if defined(C1M_T6_OLD) || (C1M_NRM * C1M_TOPK > 32)   // (NRM 6: 36 picks > 32 lanes: the bitmap path, the same slots)
   // distinct experts in ascending order: a 384-bit bitmap, word prefix counts, slot = rank of the id among the chosen
   if (tid < NEW) S.bm[tid] = 0u;
-  if (tid < MAXX * NRM) S.xw[tid / NRM][tid % NRM] = 0.f, S.xk[tid / NRM][tid % NRM] = -1;
+  for (int idx = tid; idx < MAXX * NRM; idx += CTH) S.xw[idx / NRM][idx % NRM] = 0.f, S.xk[idx / NRM][idx % NRM] = -1;
   cbar();
   if (tid < NR * TOPK) {
     const int e = S.ids[tid / TOPK][tid % TOPK];
@@ -3700,11 +3704,19 @@ if constexpr (HX) {
     }
   }
   cbar();
+#ifdef C1M_RTF
+  if (w == 0) {
+    if (lane == 0) mb_arrive(su32(&S.route));
+    if (c == 0)
+      for (int j = S.nexp + lane; j < MAXX; j += 32) red_rlx(a.cnt + C_H + j, (unsigned)SH_NU);
+  }
+#else
   if (tid == 0) {
     if (c == 0)  // unused h slots: their arrivals, so every slot counts 36 per call
       for (int j = S.nexp; j < MAXX; ++j) red_rel(a.cnt + C_H + j, (unsigned)SH_NU);
     mb_arrive(su32(&S.route));
   }
+#endif
   cbar();
 #else
   // distinct experts in ascending order on warp 0 alone (2 barriers instead of 5): lane i < NR TOPK
@@ -4014,18 +4026,20 @@ if (w == NCW + 1) {   // the KV-push warp: attention mode 3, the owner's push of
         const int njt = (l == 0 || A.push_topk) ? KVR : WIN;   // index layers inside a run: their new top-k too
         const bool hxa = A.ix != nullptr || A.eg != nullptr;   // (a phase layer)
         (void)hxa;
-        auto push = [&](const int jlo, const int jhi, const bool dd) {   // the records j in [jlo, jhi) of every row (dd: C1M_PDD's
+        auto push_chunk = [&](const int jlo, const int jhi, const bool dd) {   // the records j in [jlo, jhi) of every row (dd: C1M_PDD's
           (void)dd;                                                      // deduplicated top-k: first occurrences only)
           const long long o0 = NR > 0 ? __ldg(A.own) : -1, o1 = NR > 1 ? __ldg(A.own + 1) : -1;
           const long long o2 = NR > 2 ? __ldg(A.own + 2) : -1, o3 = NR > 3 ? __ldg(A.own + 3) : -1;
 #if C1M_NRM > 4
           const long long o4 = NR > 4 ? __ldg(A.own + 4) : -1, o5 = NR > 5 ? __ldg(A.own + 5) : -1;
 #endif
+#if C1M_NRM > 6
+          const long long o6 = NR > 6 ? __ldg(A.own + 6) : -1, o7 = NR > 7 ? __ldg(A.own + 7) : -1;
+#endif
           // record info on lane k (this CTA's k-th record rr = c + NCTA k), then all 32 lanes copy chunks in batches of 8
           // independent loads (the copy is latency-bound otherwise: ~1 us per dependent HBM round)
           const int nj = jhi - jlo;
-          static_assert((NRM * KVR + NCTA - 1) / NCTA <= 32, "push: one record per lane");
-          const int nrec = (NR * nj - c + NCTA - 1) / NCTA;   // <= 20 (NRM 6: <= 30)
+          const int nrec = (NR * nj - c + NCTA - 1) / NCTA;   // <= 32 per chunk
           long long rk = 0;
           const uint8_t* srcd = nullptr;
           const uint8_t* srcs = nullptr;
@@ -4042,6 +4056,9 @@ if (w == NCW + 1) {   // the KV-push warp: attention mode 3, the owner's push of
               fresh = sl_ == o0 || sl_ == o1 || sl_ == o2 || sl_ == o3;
 #if C1M_NRM > 4
               fresh = fresh || sl_ == o4 || sl_ == o5;
+#endif
+#if C1M_NRM > 6
+              fresh = fresh || sl_ == o6 || sl_ == o7;
 #endif
             }
   #pragma unroll
@@ -4103,6 +4120,12 @@ if (w == NCW + 1) {   // the KV-push warp: attention mode 3, the owner's push of
 #ifdef C1M_PSTAMP
           if (jlo > 0 && pl == 0 && l == ltim && tim0) tim0[43] = gtime();   // (copy loop issued)
 #endif
+        };
+        auto push = [&](const int jlo, const int jhi, const bool dd) {
+          constexpr int JMAX = (32 * NCTA) / NRM;   // 1 pass for NRM <= 6, 2 passes for NRM = 8
+          static_assert((NRM * JMAX + NCTA - 1) / NCTA <= 32, "push_chunk: one record per lane");
+          for (int j0 = jlo; j0 < jhi; j0 += JMAX)
+            push_chunk(j0, j0 + JMAX < jhi ? j0 + JMAX : jhi, dd);
         };
 #ifndef C1M_PUSH_OLD
         // an index layer's window records (j < WIN) do not depend on its selection: pushed

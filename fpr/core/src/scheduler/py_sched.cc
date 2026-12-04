@@ -46,7 +46,7 @@ enum Fld {
   F_INFLIGHT, F_FIRST_PENDING, F_MAX_NEW_TOKENS, F_PRIORITY, F_SCORE, F_FORCED, F_ARRIVAL, F_PROMPT_LEN, F_ADMIT_TIME,
   F_PF_PROGRESS_TIME, F_FIRST_CHUNK_TIME, F_FIRST_TOKEN_TIME, F_FINISH_TIME, F_LAST_PF_STEP, F_CP_FORCED, F_UID,
   F_HOME_RANK, F_N_PREEMPT, F_N_MIGRATE, F_ADMIT_STEPS_WAITED, F_HIT_TOKENS_TOTAL, F_COPIED_TOKENS_TOTAL, F_CP_PREV_SUBS,
-  F_CP_SHADOW_RANKS
+  F_CP_SHADOW_RANKS, F_INFLIGHT_ROWS, F_C1_WIDE_OK, F_ACC_EMA
 };
 const std::unordered_map<std::string, int>& fields() {
   static const std::unordered_map<std::string, int> m = {
@@ -60,7 +60,8 @@ const std::unordered_map<std::string, int>& fields() {
       {"cp_forced", F_CP_FORCED}, {"uid", F_UID}, {"home_rank", F_HOME_RANK}, {"n_preempt", F_N_PREEMPT},
       {"n_migrate", F_N_MIGRATE}, {"admit_steps_waited", F_ADMIT_STEPS_WAITED}, {"hit_tokens_total", F_HIT_TOKENS_TOTAL},
       {"copied_tokens_total", F_COPIED_TOKENS_TOTAL}, {"cp_prev_subs", F_CP_PREV_SUBS},
-      {"cp_shadow_ranks", F_CP_SHADOW_RANKS}};
+      {"cp_shadow_ranks", F_CP_SHADOW_RANKS}, {"inflight_rows", F_INFLIGHT_ROWS},
+      {"c1_wide_ok", F_C1_WIDE_OK}, {"acc_ema", F_ACC_EMA}};
   return m;
 }
 int field_id(const std::string& f) {
@@ -113,6 +114,9 @@ py::object get_field(const SReq& q, int f) {
       for (auto& e : q.cp_shadows) l.append(py::make_tuple(e.first, e.second.second));
       return std::move(l);
     }
+    case F_INFLIGHT_ROWS: return py::int_(q.inflight_rows);
+    case F_C1_WIDE_OK: return py::bool_(q.c1_wide_ok);
+    case F_ACC_EMA: return py::float_(q.acc_ema);
   }
   return py::none();
 }
@@ -149,6 +153,9 @@ void set_field(SReq& q, int f, py::handle v) {
     case F_ADMIT_STEPS_WAITED: q.admit_steps_waited = v.cast<int64_t>(); break;
     case F_HIT_TOKENS_TOTAL: q.hit_tokens_total = v.cast<int64_t>(); break;
     case F_COPIED_TOKENS_TOTAL: q.copied_tokens_total = v.cast<int64_t>(); break;
+    case F_INFLIGHT_ROWS: q.inflight_rows = v.cast<int64_t>(); break;
+    case F_C1_WIDE_OK: q.c1_wide_ok = v.cast<bool>(); break;
+    case F_ACC_EMA: q.acc_ema = v.cast<double>(); break;
     default: throw py::attribute_error("read-only C++ request field");
   }
 }
@@ -473,6 +480,7 @@ class PySched {
   bool paused_new() const { return s_->paused_new_; }
   int64_t max_new_cap(int64_t n) const { return s_->max_new_cap(n); }
   int32_t seats_per_rank() const { return s_->seats_per_rank(); }
+  int64_t c1_n() const { return s_->c1_n; }
   std::string stats_json() const { return s_->stats_json(); }
 
  private:
@@ -524,6 +532,7 @@ PYBIND11_MODULE(fpr_sched_py, m) {
       .def("decode_load_t", &PySched::decode_load_t)
       .def("prefill_sorted_t", &PySched::prefill_sorted_t)
       .def("paused_new", &PySched::paused_new)
+      .def("c1_n", &PySched::c1_n)
       .def("stats_json", &PySched::stats_json)
       .def("add_request", &PySched::add_request)
       .def("abort", &PySched::abort)

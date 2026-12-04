@@ -769,12 +769,19 @@ class HSD:
             _out_glue[(n,)](self.by_slot[r], self.by_slot[r].stride(0), st.last, st.draft_tokens, st.draft_tokens.stride(0),
                             tb["g_dslot"], g["gns"], n, r * Dp, Dp, tb["seq_of_d"], self.next_ids[r],
                             self.next_ids[r].stride(0), self.num_emitted[r], MAXS1=self.max_seqs + 1, K=k,
-                            KP=triton.next_power_of_2(k + 1), num_warps=1)
+                            KP=triton.next_power_of_2(self.by_slot[r].shape[1]), num_warps=1)
         else:
             sinks = (torch.arange(n, device=dv) // Dp) * (self.max_seqs + 1) + self.max_seqs
             gsl = torch.where(gok, tb["g_dslot"], sinks)
-            self.by_slot[r].index_copy_(0, gsl, torch.cat([st.last[:n][:, None], st.draft_tokens[:n]], 1))
-            self.next_ids[r].index_copy_(0, tb["seq_of_d"], self.by_slot[r][gsl[r * Dp:(r + 1) * Dp]])
+            row_v = torch.cat([st.last[:n][:, None], st.draft_tokens[:n]], 1)
+            if self.by_slot[r].shape[1] > k + 1:
+                pad_c = self.by_slot[r].shape[1] - (k + 1)
+                self.by_slot[r].index_copy_(0, gsl, torch.cat([row_v, torch.full((n, pad_c), -1, dtype=torch.int64, device=dv)], 1))
+                nx_v = torch.cat([row_v, torch.zeros((n, pad_c), dtype=torch.int64, device=dv)], 1)
+                self.next_ids[r].index_copy_(0, tb["seq_of_d"], nx_v[r * Dp:(r + 1) * Dp])
+            else:
+                self.by_slot[r].index_copy_(0, gsl, row_v)
+                self.next_ids[r].index_copy_(0, tb["seq_of_d"], self.by_slot[r][gsl[r * Dp:(r + 1) * Dp]])
             self.num_emitted[r].zero_()
             self.num_emitted[r].index_copy_(0, tb["seq_of_d"], torch.where(live, ns, 0).to(torch.int32))
 
@@ -1040,11 +1047,11 @@ def _out_glue(by_ptr, by_stride, last_ptr, drafts_ptr, drafts_stride, g_dslot_pt
     kk = tl.arange(0, KP)
     v = tl.where(kk == 0, tl.load(last_ptr + q), tl.load(drafts_ptr + q * drafts_stride + kk - 1, mask=(kk >= 1) & (kk <= K),
                                                              other=0))
-    tl.store(by_ptr + slot * by_stride + kk, v, mask=kk <= K)
+    tl.store(by_ptr + slot * by_stride + kk, tl.where(kk <= K, v, -1), mask=kk < by_stride)
     j = q - r0
     if (j >= 0) & (j < Dp):
         si = tl.load(seq_of_d_ptr + j)
-        tl.store(next_ptr + si * next_stride + kk, v, mask=kk <= K)
+        tl.store(next_ptr + si * next_stride + kk, tl.where(kk <= K, v, 0), mask=kk < next_stride)
         tl.store(nemit_ptr + si, tl.where(ok, tl.load(gns_ptr + q), 0).to(tl.int32))
 
 

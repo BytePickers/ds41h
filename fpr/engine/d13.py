@@ -187,6 +187,8 @@ class D13:
         assert eng.cfg.upload_v2, "D13 uses the bucket input blobs (EngineConfig.upload_v2)"
         RX = _rx()
         self.RX = RX
+        self.lane = getattr(H.hsd, "lane", None)         # FPR_C1_KMAX: optional C1 wide-k lane HSD (hsdt_c1k)
+        self.hsd_main = getattr(H.hsd, "main", H.hsd)
         self.lock = threading.RLock()
         self.inflight = None
         cfg = eng.cfg
@@ -277,6 +279,11 @@ class D13:
         eng, E = self.eng, self.E
         if not eng.cfg.graphs:
             return "graphs off"
+        lane = getattr(eng.hooks.hsd, "lane", None)
+        lane_k1 = (lane.k + 1) if lane is not None else 0
+        total_seqs = sum(len(sb.seqs) for sb in batches)
+        use_lane = bool(lane_k1 and total_seqs == 1 and any(sb.n_rows == lane_k1 for sb in batches))
+        exp_k1 = lane_k1 if use_lane else K1
         mx = 0
         for sb, ct in zip(batches, cts):
             if sb.copies:
@@ -288,10 +295,10 @@ class D13:
                 continue
             if np.any(ct.kind[:S] != 0) or np.any(ct.forced[:S] != 0) or np.any(ct.score[:S] != 0):
                 return "prefill / forced / score rows"
-            if np.any(ct.n_rows[:S] != K1) or np.any(ct.row0[:S] != K1 * np.arange(S)):
+            if np.any(ct.n_rows[:S] != exp_k1) or np.any(ct.row0[:S] != exp_k1 * np.arange(S)):
                 return "decode layout"
             for se, st_ in zip(sb.seqs, ct.start[:S].tolist()):
-                mx = max(mx, (st_ if st_ >= 0 else se.known + K1) + K1)
+                mx = max(mx, (st_ if st_ >= 0 else se.known + exp_k1) + exp_k1)
         if mx > E.GRAPH_MAX_CTX:
             return "context beyond the decode graphs' indexer bound"
         return ""
@@ -350,70 +357,81 @@ class D13:
                 eng.stats["long_steps"] = eng.stats.get("long_steps", 0) + 1
             else:
                 R = eng.bucket_of(max(n, 1))
-            # ENG_C1_MEGA: C1 steps get their own graph L (ENG_C1_MEGA_AB: per arm). getattr: tolerate an engine.py older
-            # than this file
-            own = getattr(eng, "c1m_owner", None)
-            mo = (own(eng.bucket(R), batches) if own else eng.c1m().owner_of(eng.bucket(R), batches)) if self.E.C1_MEGA else None
-            abk = getattr(eng, "_ab_key", None)
-            lk = (R, "LA") if mo is None else (R, "LA", "M", mo) + (abk() if abk else ())
-            if lk not in eng.graphs:
-                return self._first(batches, cts, R, mo)
-            st = eng.bucket(R)
-            eng.bump_serial(batches)           # (PREV_STEP_CHECK: this async step's serial, before its device-token reads)
-            eng._tag_mega(st, mo)
-            self._pre(st, batches, cts, R)
-            t1 = time.perf_counter()
-            eng.replay(lk)
-            t2 = time.perf_counter()
-            live = self.steady is not None and self.steady.live and self.steady.is_steady(batches, self.inflight, R)
-            if live:                           # ENG_D13S=on: no wait for N, no positions D2H, HSD prepared on the device
-                self.steady.defer_extract(self.inflight)
-                t3 = t4 = time.perf_counter()
-                self.steady.prepare_device(st, batches)
-            else:
-                if self.inflight is not None:
-                    self._extract(self.inflight)
-                t3 = time.perf_counter()
-                pb = self._positions(st, batches)
-                t4 = time.perf_counter()
-                if self.steady is not None:
-                    self.steady.before_prepare(st, batches)
-                eng._prepare_head_on_streams(st, pb)
-                if self.steady is not None:
-                    self.steady.after_prepare(st, batches)
-            self._set_prev_seq(batches)
-            hk = eng._hkey(R)
-            h = StepHandle(self, batches[0].step if batches else 0)
-            if hk is not None and hk in eng.graphs:
-                eng.replay(hk)
-            else:
-                eng.hooks.head_eager(st)      # new HSD key (graph H captured when this step is extracted) / grammar
-                h.cap_h = hk
-            self._advance(st, batches)
-            h.ev = self._record()
-            t5 = time.perf_counter()
-            h.batches, h.tabs, h.R = list(batches), [st[r]["tab"] for r in range(W)], R
-            h.grammar = dict(eng.hooks.grammar)
-            ms = lambda a_, b_: round((b_ - a_) * 1000, 3)  # noqa: E731
-            h.t = dict(prep=ms(t0, t1), launch_l=ms(t1, t2), wait_prev=ms(t2, t3), pos_wait=ms(t3, t4),
-                       head=ms(t4, t5), host_total=ms(t0, t5) - ms(t2, t4))
-            if mo is not None and abk and abk():   # ENG_C1_MEGA_AB: this C1 step's arm (PHYS_STEP_TIMES "d13" dict)
-                h.t["ab"] = eng._ab_i
-            if PRE_T:
-                h.t["pre_r"] = self._pre_r
-                h.t["seqs_r"] = [len(sb.seqs) for sb in batches]
-            eng.last_st = st
-            eng.stats["steps"] += 1
-            eng.stats["graph_steps"] += 1
-            self.stats["async_steps"] += 1
-            if self.steady is not None:
-                self.steady.last_prep = h
-                if live:
-                    h.t["d13s"] = 1
-            if _ROUTE_STATS and eng.stats["steps"] % 256 == 0:   # ENG_ROUTE_STATS (debug, default off): see engine.py
-                eng._dump_route_stats()
-            self.inflight = h
-            return h
+            H = eng.hooks
+            use_lane = (self.lane is not None and sum(len(sb.seqs) for sb in batches) == 1
+                        and R == self.lane.k + 1)
+            use_hsd = self.lane if use_lane else self.hsd_main
+            prev_hsd = H.hsd
+            H.hsd = use_hsd
+            try:
+                # ENG_C1_MEGA: C1 steps get their own graph L (ENG_C1_MEGA_AB: per arm). getattr: tolerate an engine.py older
+                # than this file
+                own = getattr(eng, "c1m_owner", None)
+                mo = (own(eng.bucket(R), batches) if own else eng.c1m().owner_of(eng.bucket(R), batches)) if self.E.C1_MEGA else None
+                abk = getattr(eng, "_ab_key", None)
+                lk = (R, "LA") if mo is None else (R, "LA", "M", mo) + (abk() if abk else ())
+                if lk not in eng.graphs:
+                    return self._first(batches, cts, R, mo)
+                st = eng.bucket(R)
+                eng.bump_serial(batches)           # (PREV_STEP_CHECK: this async step's serial, before its device-token reads)
+                eng._tag_mega(st, mo)
+                self._pre(st, batches, cts, R)
+                t1 = time.perf_counter()
+                eng.replay(lk)
+                t2 = time.perf_counter()
+                live = (self.steady is not None and self.steady.live and use_hsd is self.hsd_main
+                        and self.steady.is_steady(batches, self.inflight, R))
+                if live:                           # ENG_D13S=on: no wait for N, no positions D2H, HSD prepared on the device
+                    self.steady.defer_extract(self.inflight)
+                    t3 = t4 = time.perf_counter()
+                    self.steady.prepare_device(st, batches)
+                else:
+                    if self.inflight is not None:
+                        self._extract(self.inflight)
+                    t3 = time.perf_counter()
+                    pb = self._positions(st, batches)
+                    t4 = time.perf_counter()
+                    if self.steady is not None and use_hsd is self.hsd_main:
+                        self.steady.before_prepare(st, batches)
+                    eng._prepare_head_on_streams(st, pb)
+                    if self.steady is not None and use_hsd is self.hsd_main:
+                        self.steady.after_prepare(st, batches)
+                self._set_prev_seq(batches)
+                hk = eng._hkey(R)
+                h = StepHandle(self, batches[0].step if batches else 0)
+                h.hsd = use_hsd
+                if hk is not None and hk in eng.graphs:
+                    eng.replay(hk)
+                else:
+                    eng.hooks.head_eager(st)      # new HSD key (graph H captured when this step is extracted) / grammar
+                    h.cap_h = hk
+                self._advance(st, batches)
+                h.ev = self._record()
+                t5 = time.perf_counter()
+                h.batches, h.tabs, h.R = list(batches), [st[r]["tab"] for r in range(W)], R
+                h.grammar = dict(eng.hooks.grammar)
+                ms = lambda a_, b_: round((b_ - a_) * 1000, 3)  # noqa: E731
+                h.t = dict(prep=ms(t0, t1), launch_l=ms(t1, t2), wait_prev=ms(t2, t3), pos_wait=ms(t3, t4),
+                           head=ms(t4, t5), host_total=ms(t0, t5) - ms(t2, t4))
+                if mo is not None and abk and abk():   # ENG_C1_MEGA_AB: this C1 step's arm (PHYS_STEP_TIMES "d13" dict)
+                    h.t["ab"] = eng._ab_i
+                if PRE_T:
+                    h.t["pre_r"] = self._pre_r
+                    h.t["seqs_r"] = [len(sb.seqs) for sb in batches]
+                eng.last_st = st
+                eng.stats["steps"] += 1
+                eng.stats["graph_steps"] += 1
+                self.stats["async_steps"] += 1
+                if self.steady is not None and use_hsd is self.hsd_main:
+                    self.steady.last_prep = h
+                    if live:
+                        h.t["d13s"] = 1
+                if _ROUTE_STATS and eng.stats["steps"] % 256 == 0:   # ENG_ROUTE_STATS (debug, default off): see engine.py
+                    eng._dump_route_stats()
+                self.inflight = h
+                return h
+            finally:
+                H.hsd = prev_hsd
 
     def _pre(self, st, batches, cts, R) -> None:
         """Steps 1-3 of dispatch (see the module doc) for every rank, on its step stream. R = the bucket key (Rk for a long
@@ -655,9 +673,11 @@ class D13:
         if not (np.asarray(ct.tokens[:n]) < 0).all():
             return None
         eng = self.eng
+        lane_k1 = (self.lane.k + 1) if self.lane is not None else 0
+        exp_k1 = lane_k1 if (lane_k1 and len(sb.seqs) == 1 and n == lane_k1) else K1
         out = []
         for se in sb.seqs:
-            if se.kind != "decode" or se.n_rows != K1:
+            if se.kind != "decode" or se.n_rows != exp_k1:
                 return None
             p = eng.prev_of(se.rid)
             if p is None or p[0] != r:
@@ -1065,7 +1085,9 @@ class D13:
         res = []
         H = eng.hooks
         g_now = H.grammar
+        hsd_now = H.hsd
         H.grammar = getattr(h, "grammar", g_now)        # this step's grammar rows (on_ctx of the next step reset it)
+        H.hsd = getattr(h, "hsd", hsd_now)              # this step's HSD (main vs C1 wide lane)
         import contextlib
         try:
             with contextlib.ExitStack() as es:          # every device's current stream = its extraction stream
@@ -1080,19 +1102,26 @@ class D13:
                     res.append(H.head_result(r, s_, batch=h.batches[r], async_=True))
         finally:
             H.grammar = g_now
+            H.hsd = hsd_now
         h._res = res
         self._post_extract(h)
         if h.cap_h is not None:
+            cap_hsd = getattr(h, "hsd", hsd_now)
             if self._dispatch_tid in (None, threading.get_ident()):
-                self._blas_ready()             # (this thread's cuBLAS handles, outside the capture)
-                eng._capture_split(h.R, st, False, h.cap_h)
+                prev_h = H.hsd
+                H.hsd = cap_hsd
+                try:
+                    self._blas_ready()             # (this thread's cuBLAS handles, outside the capture)
+                    eng._capture_split(h.R, st, False, h.cap_h)
+                finally:
+                    H.hsd = prev_h
             else:
                 # extracted on another thread (served D13: the adapter's merge thread). Capturing here would race the
                 # dispatch thread's CUDA calls (global capture mode: its Worker.copies synchronize invalidates the capture)
                 # and needs this thread's cuBLAS handles (cublasCreate inside the capture -> EngineCore dead). The next
                 # dispatch captures it first, before any HSD prepare (HSD still holds this step's prepared state: a key's
                 # capture must see that key's prepare).
-                self._pending_caps.append((h.R, h.cap_h))
+                self._pending_caps.append((h.R, h.cap_h, cap_hsd))
                 self.stats["deferred_caps"] = self.stats.get("deferred_caps", 0) + 1
             h.cap_h = None
         h.t.update(extract_wait=round((t1 - t0) * 1000, 3), extract=round((time.perf_counter() - t1) * 1000, 3))
@@ -1127,12 +1156,19 @@ class D13:
         """Graph H captures deferred by _extract (another thread extracted), on the dispatch thread, before this step's
         HSD prepare. A key captured meanwhile (an eager step of the same key) is skipped."""
         self._dispatch_tid = threading.get_ident()
+        H = self.eng.hooks
         while self._pending_caps:
-            R, hk = self._pending_caps.pop(0)
+            R, hk, cap_hsd = self._pending_caps.pop(0)
             if hk in self.eng.graphs:
                 continue
-            self._blas_ready()
-            self.eng._capture_split(R, self.eng.bucket(R), False, hk)
+            prev_h = H.hsd
+            if cap_hsd is not None:
+                H.hsd = cap_hsd
+            try:
+                self._blas_ready()
+                self.eng._capture_split(R, self.eng.bucket(R), False, hk)
+            finally:
+                H.hsd = prev_h
 
     def drain(self) -> None:
         with self.lock:
@@ -1161,6 +1197,7 @@ class D13:
         H.head_eager(st)
         self._advance(st, batches)
         h = StepHandle(self, batches[0].step if batches else 0)
+        h.hsd = H.hsd
         h.ev = self._record()
         h.batches, h.tabs, h.R = list(batches), [st[r]["tab"] for r in range(W)], R
         h.grammar = dict(H.grammar)

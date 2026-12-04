@@ -43,8 +43,10 @@ def ext():
 def _cfg(d13) -> dict:
     M = sys.modules[type(d13).__module__]
     eng = d13.eng
+    lane = getattr(d13, "lane", None)
     return dict(graphs=bool(eng.cfg.graphs), largest_bucket=int(eng.cfg.buckets[-1]), graph_max_ctx=int(d13.E.GRAPH_MAX_CTX),
-                k1=int(M.K1), delta_cap=int(M.DELTA_CAP), fb_reuse=bool(M.FB_REUSE), scratch=[int(x.scratch) for x in d13.rx])
+                k1=int(M.K1), lane_k1=int(lane.k + 1) if lane is not None else 0, delta_cap=int(M.DELTA_CAP),
+                fb_reuse=bool(M.FB_REUSE), scratch=[int(x.scratch) for x in d13.rx])
 
 
 def _hcfg(hsd) -> dict:

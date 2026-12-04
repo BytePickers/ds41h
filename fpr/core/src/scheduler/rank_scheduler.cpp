@@ -91,6 +91,14 @@ RankScheduler::RankScheduler(const Geometry& g_, const CostParams& cost_, const 
     else if (p.kind == "window") window_bpp_ = p.bytes_per_page;
     else if (p.kind == "state") state_bpp_ = p.bytes_per_page;
   }
+  const char* c1k = std::getenv("FPR_C1_KMAX");
+  int64_t c1_kmax = (c1k && *c1k) ? std::atoll(c1k) : 0;
+  c1_n = (c1_kmax > g.spec_k) ? (c1_kmax + 1) : 0;
+  adaptive_k = env_on("FPR_ADAPTIVE_K", false);
+  const char* sl = std::getenv("FPR_ADAPTIVE_K_SLOPE");
+  if (sl && *sl) adaptive_k_slope = std::atof(sl);
+  const char* pr = std::getenv("FPR_ADAPTIVE_K_PROBE");
+  if (pr && *pr) adaptive_k_probe = std::max<int64_t>(1, std::atoll(pr));
 }
 
 std::unique_ptr<IScheduler> make_scheduler(const Geometry& g, const CostParams& cost, const SchedConfig& cfg,
@@ -418,12 +426,12 @@ StepPlan RankScheduler::schedule(double now) {
     int64_t n, end, start;
     if (cfg.async_mode) {
       if (q.num_output + q.inflight + (int64_t)q.first_pending >= q.max_new_tokens) continue;
-      int64_t lead = (q.inflight + 1) * K1;
-      int64_t room = g.max_model_len - q.num_computed - q.inflight * K1;
+      int64_t lead = q.inflight_rows + K1;
+      int64_t room = g.max_model_len - q.num_computed - q.inflight_rows;
       if (room < K1) continue;
       n = K1;
       end = std::min(q.num_computed + lead, g.max_model_len);
-      start = q.forced ? q.num_computed + q.inflight * K1 : -1;
+      start = q.forced ? q.num_computed + q.inflight_rows : -1;
     } else {
       n = std::min(K1, g.max_model_len - q.num_computed);
       end = std::min(q.num_computed + n, g.max_model_len);
@@ -438,7 +446,7 @@ StepPlan RankScheduler::schedule(double now) {
     w.replay_start = q.replay_start; w.forced = q.forced; w.uid = q.uid; w.known = q.num_computed;
     plan.work.push_back(std::move(w));
     plan.loads[q.rank].add_decode(n, q.num_tokens());
-    if (cfg.async_mode) q.inflight += 1;
+    if (cfg.async_mode) { q.inflight += 1; q.inflight_rows += n; }
   }
 
   // 2. rebalance (in async mode, request_move_ holds the victim 1 step until inflight == 0, then migrates)
@@ -456,6 +464,9 @@ StepPlan RankScheduler::schedule(double now) {
   // 4. prefill quota
   fill_prefill(plan, plan.loads, now);
   if (!error_.empty()) return plan;
+
+  // 5. FPR_C1_KMAX (+ optional FPR_ADAPTIVE_K): widen a single-sequence decode step to 1 + k_max rows
+  if (c1_n && plan.work.size() == 1 && plan.work[0].kind == "decode") c1_widen(plan);
 
   if (!plan.work.empty()) {
     std::vector<CopyOp> t = kv_->tier_copies(plan.step);
@@ -1469,6 +1480,45 @@ void RankScheduler::drop_shadows(SReq& q) {
   q.cp_prev_subs.clear();
 }
 
+// -- 5. FPR_C1_KMAX + FPR_ADAPTIVE_K
+void RankScheduler::c1_widen(StepPlan& plan) {
+  SeqWork& w = plan.work[0];
+  auto it = reqs.find(w.rid);
+  if (it == reqs.end()) return;
+  SReq& q = *it->second;
+  const int64_t K1 = k1(), n = c1_n;
+  if (w.n != K1 || q.forced || !q.c1_wide_ok) return;
+  if (adaptive_k && q.acc_steps >= 4) {
+    const double p = std::min(std::max(q.acc_ema, 0.05), 0.99);
+    const int64_t k_base = K1 - 1, k_wide = n - 1;
+    const double e_base = (1.0 - std::pow(p, (double)(k_base + 1))) / (1.0 - p);
+    const double e_wide = (1.0 - std::pow(p, (double)(k_wide + 1))) / (1.0 - p);
+    const double cost_ratio = 1.0 + adaptive_k_slope * (double)(k_wide - k_base);
+    if ((e_wide / e_base) < cost_ratio * 1.02) {
+      q.narrow_streak += 1;
+      if (q.narrow_streak < adaptive_k_probe) {
+        stat("c1_narrow_adapt") += 1;
+        return;
+      }
+      q.narrow_streak = 0;
+      stat("c1_probe_adapt") += 1;
+    } else {
+      q.narrow_streak = 0;
+    }
+  }
+  const int64_t before = cfg.async_mode ? (q.inflight_rows - w.n) : 0;
+  if (g.max_model_len - q.num_computed - before < n) return;
+  const int64_t end = q.num_computed + before + n;
+  const int64_t wend = end + g.draft_window_tokens + (n - K1);
+  if (!kv_->allocate(q.rid, q.num_computed, end, wend)) return;
+  w.n = n;
+  if (cfg.async_mode) q.inflight_rows += (n - K1);
+  RankLoad ld;
+  ld.add_decode(n, q.num_tokens());
+  plan.loads[w.rank] = ld;
+  stat("c1_wide") += 1;
+}
+
 // ------------------------------------------------------------------------------------------------ results
 std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<std::pair<Rid, int32_t>>& accepted,
                                        double now) {
@@ -1499,7 +1549,13 @@ std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<s
       a = std::min(a, q.max_new_tokens - q.num_output);
       q.num_computed += a;
       q.num_output += a;
-      if (cfg.async_mode) q.inflight -= 1;
+      if (w.n > 1) {
+        const int64_t k_used = w.n - 1;
+        const double obs_p = (a >= w.n) ? 0.96 : std::min(0.95, std::max(0.0, (double)(a - 1) / (double)k_used));
+        q.acc_ema = 0.75 * q.acc_ema + 0.25 * obs_p;
+        q.acc_steps += 1;
+      }
+      if (cfg.async_mode) { q.inflight -= 1; q.inflight_rows -= w.n; }
     } else if (cfg.async_mode) {
       if (w.last_chunk) {
         q.num_output += 1;

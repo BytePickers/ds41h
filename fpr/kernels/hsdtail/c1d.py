@@ -125,29 +125,31 @@ class DrafterC1M:
             f"allocated {[round(torch.cuda.memory_allocated(d) / 1e9, 1) for d in self.devs]} GB")
 
     def _buffers(self):
-        """= kernels/c1mega/c1mega_eng.py C1Mega._buffers (sizes of the main-model instance: upper bounds here)."""
+        """= kernels/c1mega/c1mega_eng.py C1Mega._buffers (sized to this build's NRM: 4 for k=3, 6 for k=5, 8 for k=7)."""
         bf, f32, i32 = torch.bfloat16, torch.float32, torch.int32
+        M = int(getattr(self.X, "nrm", lambda: NRM)())
+        self.NRM = M
         self.B = []
         for r, dev in enumerate(self.devs):
             with torch.cuda.device(dev):
                 z = lambda *sh, dt=f32: torch.zeros(*sh, dtype=dt, device=dev)  # noqa: E731
                 B = dict(
-                    chain=[z(NRM, D, dt=bf), z(NRM, HC, D, dt=bf), z(NRM, D, dt=bf), z(NRM, dt=i32), z(NRM, 4), z(NRM, 4),
-                           z(NRM, 16), z(NRM, 384), z(NRM, 6, dt=i32), z(NRM, 6), z(NRM, D, dt=bf)],
-                    Xo=z(NRM, HC, D, dt=bf), ain=z(NRM, D, dt=bf), apre=z(NRM, 4), apost=z(NRM, 4), acomb=z(NRM, 16),
-                    qakv=z(4, 1792, dt=bf), qrout=z(NRM, 1280, dt=bf), kvout=z(NRM, 512, dt=bf), q=z(4, 16, 512, dt=bf),
-                    o=z(4, 16, 512, dt=bf),
-                    scr=[z(4, 2048, dt=bf), z(4, D, dt=bf), z(132 * 4), z(132 * 4 * 25), z(4 * 384), z(72 * 32 * 4),
-                         z(4, 576, dt=bf), z(36 * 4), z(24 * 4 * 608, dt=torch.float16), z(80, dt=i32), z(132, dt=i32)],
-                    fscr=[z(132 * 4), z(132 * 4 * 25), z(4 * 4 * 20 * 16 * 512), z(4 * 4 * 20 * 32)],
-                    qall=torch.full((2, 4, 64, 512), -0.0, dtype=bf, device=dev),
-                    ogl=torch.full((2, 4, 8192), -0.0, dtype=bf, device=dev),
-                    ar1=torch.full((2, 4, 4, D), -0.0, dtype=f32, device=dev),
-                    ar2=torch.full((2, 4, 4, D), -0.0, dtype=bf, device=dev),
-                    rdy=z(132 + NRM + 1, dt=i32), stg=torch.zeros(self.X.stg_bytes(), dtype=torch.uint8, device=dev),
+                    chain=[z(M, D, dt=bf), z(M, HC, D, dt=bf), z(M, D, dt=bf), z(M, dt=i32), z(M, 4), z(M, 4),
+                           z(M, 16), z(M, 384), z(M, 6, dt=i32), z(M, 6), z(M, D, dt=bf)],
+                    Xo=z(M, HC, D, dt=bf), ain=z(M, D, dt=bf), apre=z(M, 4), apost=z(M, 4), acomb=z(M, 16),
+                    qakv=z(M, 1792, dt=bf), qrout=z(M, 1280, dt=bf), kvout=z(M, 512, dt=bf), q=z(M, 16, 512, dt=bf),
+                    o=z(M, 16, 512, dt=bf),
+                    scr=[z(M, 2048, dt=bf), z(M, D, dt=bf), z(132 * M), z(132 * M * 25), z(M * 384), z(72 * 32 * M),
+                         z(M, 576, dt=bf), z(36 * M), z(6 * M * M * 608, dt=torch.float16), z(int(getattr(self.X, "cnt_n", lambda: 80)()), dt=i32), z(132, dt=i32)],
+                    fscr=[z(132 * M), z(132 * M * 25), z(M * 4 * 20 * 16 * 512), z(M * 4 * 20 * 32)],
+                    qall=torch.full((2, M, 64, 512), -0.0, dtype=bf, device=dev),
+                    ogl=torch.full((2, M, 8192), -0.0, dtype=bf, device=dev),
+                    ar1=torch.full((2, W, M, D), -0.0, dtype=f32, device=dev),
+                    ar2=torch.full((2, W, M, D), -0.0, dtype=bf, device=dev),
+                    rdy=z(132 + M + 1, dt=i32), stg=torch.zeros(self.X.stg_bytes(), dtype=torch.uint8, device=dev),
                     tim=torch.zeros(132 * 192 if self.tim else 0, dtype=torch.int64, device=dev),
-                    ti0=torch.full((NRM, 1, 512), -1, dtype=i32, device=dev), tl0=z(NRM, dt=i32),
-                    xn=z(NRM, HC, D, dt=bf), comp0=torch.zeros(0, dtype=torch.uint8, device=dev))
+                    ti0=torch.full((M, 1, 512), -1, dtype=i32, device=dev), tl0=z(M, dt=i32),
+                    xn=z(M, HC, D, dt=bf), comp0=torch.zeros(0, dtype=torch.uint8, device=dev))
                 self.B.append(B)
 
     def packs(self, owner, dranks):

@@ -23,7 +23,11 @@ import c1d as _C
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.environ.get("C1D3_BUILD", os.path.join(HERE, "build"))
-KINDS3 = {"s8m_nox2": (os.path.join(HERE, "c1d_s8m3_nox2.cu"), ())}
+KINDS3 = {
+    "s8m_nox2": (os.path.join(HERE, "c1d_s8m3_nox2.cu"), ()),
+    "s8m_nox2_k5": (os.path.join(HERE, "c1d_s8m3_nox2_k5.cu"), ()),
+    "s8m_nox2_k7": (os.path.join(HERE, "c1d_s8m3_nox2_k7.cu"), ()),
+}
 for k_, v_ in KINDS3.items():
     _C.KINDS.setdefault(k_, v_)
 NRM, D, HC = _C.NRM, _C.D, _C.HC
@@ -60,7 +64,8 @@ class DrafterC1M(_C.DrafterC1M):
         """c1d's buffers with srv8m's scratch sizes (c1mega_eng.py C1Mega._buffers, M = NRM = 4)."""
         super()._buffers()
         bf, f32, i32 = torch.bfloat16, torch.float32, torch.int32
-        M = NRM
+        M = int(getattr(self.X, "nrm", lambda: NRM)())
+        self.NRM = M
         lam = int(getattr(self.X, "lamport", lambda: 1 if getattr(self.X, "rtl", lambda: False)() else 0)())
         for r, dev in enumerate(self.devs):
             B = self.B[r]

@@ -150,6 +150,7 @@ inline Config cfg_of(py::dict c) {
   x.largest_bucket = py::cast<int64_t>(c["largest_bucket"]);
   x.graph_max_ctx = py::cast<int64_t>(c["graph_max_ctx"]);
   x.k1 = py::cast<int64_t>(c["k1"]);
+  x.lane_k1 = c.contains("lane_k1") ? py::cast<int64_t>(c["lane_k1"]) : 0;
   x.delta_cap = py::cast<int64_t>(c["delta_cap"]);
   x.fb_reuse = py::cast<bool>(c["fb_reuse"]);
   py::sequence sc = c["scratch"];

@@ -34,10 +34,10 @@ POOLS = ("paged", "window", "state")
 _SEP = "\x1f"
 # the Request fields that live in C++ (everything the scheduler reads or writes)
 LIVE = ("phase", "rank", "num_computed", "num_output", "prefill_end", "cached_tokens", "replay_start",
-        "skip_until_step", "inflight", "first_pending", "max_new_tokens", "priority", "score", "forced", "arrival",
-        "admit_time", "pf_progress_time", "first_chunk_time", "first_token_time", "finish_time", "last_pf_step",
-        "cp_forced", "uid", "home_rank", "n_preempt", "n_migrate", "admit_steps_waited", "hit_tokens_total",
-        "copied_tokens_total")
+        "skip_until_step", "inflight", "inflight_rows", "c1_wide_ok", "acc_ema", "first_pending", "max_new_tokens",
+        "priority", "score", "forced", "arrival", "admit_time", "pf_progress_time", "first_chunk_time",
+        "first_token_time", "finish_time", "last_pf_step", "cp_forced", "uid", "home_rank", "n_preempt", "n_migrate",
+        "admit_steps_waited", "hit_tokens_total", "copied_tokens_total")
 SCALARS = ("step_id", "rr", "imbalance_steps", "pf_credit", "dec_since_mixed", "lam")
 _MOD = None
 _VIEWS: dict = {}
@@ -199,6 +199,7 @@ class CxxRankScheduler:
         pools = [(p.name, p.kind, p.tokens_per_page, p.bytes_per_page, p.num_pages) for p in geom.pools()]
         self._cx = S.Scheduler(dataclasses.asdict(geom), pools, dict(vars(cost.p)), dataclasses.asdict(self.cfg), kvo,
                                self._hash_cb, hbm_pages(), os.environ.get("PHYS_POISON_ON_FREE", ""))
+        self.c1_n = int(self._cx.c1_n()) if hasattr(self._cx, "c1_n") else 0
         self._kv = kvo if kvo is not None else _PrivateKV(self)
         self._kv_real = self._kv
         self._cfg_seen = dict(vars(self.cfg))
@@ -396,9 +397,12 @@ class CxxRankScheduler:
             return False
         if ims and not isinstance(req.hash_fn, ImageBlockKeys):    # as Python's add_request (its keys feed C++)
             req.hash_fn = ImageBlockKeys(req.hash_fn, ims, self.g.page_tokens)
+        c1_ok = bool(getattr(req, "c1_wide_ok", True))
         req._cx_h = h
         if not getattr(type(req), "_cx_live", False):
             req.__class__ = _view_cls(type(req))
+        if not c1_ok:
+            req.c1_wide_ok = False
         self._objs[crid] = req
         self._keys[crid] = req.rid
         return True

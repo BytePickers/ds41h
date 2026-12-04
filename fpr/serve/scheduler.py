@@ -41,10 +41,13 @@ WAITING, PREFILL, DECODE, FINISHED = "waiting", "prefill", "decode", "finished"
 
 # FPR_C1_KMAX: k_max > geometry.spec_k widens a
 # step whose ONLY work is one decoding sequence to 1 + k_max rows (a "C1 step"); every other step keeps k + 1 rows per
-# sequence. Decided at the end of schedule(), once admission / prefill can no longer add work (_c1_widen). Not in
-# SchedConfig: the C++ port and the gtrace recorder serialize every SchedConfig field (and the C++ scheduler has no
-# widened path: RankScheduler stays Python while it is on).
+# sequence. Decided at the end of schedule(), once admission / prefill can no longer add work (_c1_widen).
+# FPR_ADAPTIVE_K=1: track per-request draft acceptance EMA in update() and only widen when E[acc(k_max)]/E[acc(k)]
+# beats the marginal step-time ratio (with periodic probing so prose->code transitions widen immediately).
 C1_KMAX = int(os.environ.get("FPR_C1_KMAX", "0") or 0)
+ADAPTIVE_K = os.environ.get("FPR_ADAPTIVE_K", "0") == "1"
+ADAPTIVE_K_STEP_SLOPE = float(os.environ.get("FPR_ADAPTIVE_K_SLOPE", "0.045") or 0.045)
+ADAPTIVE_K_PROBE_EVERY = int(os.environ.get("FPR_ADAPTIVE_K_PROBE", "32") or 32)
 
 
 @dataclass(eq=False)          # identity equality: `q in running` / remove() must not compare every field
@@ -88,6 +91,9 @@ class Request:
     inflight_rows: int = 0                 # async mode: their rows (k + 1 each; 1 + k_max for a widened C1 step)
     c1_wide_ok: bool = True                # FPR_C1_KMAX: this sequence may run widened C1 steps (the adapter clears it
                                            # for structured-output requests: grammar rows are built for k drafts)
+    acc_ema: float = 0.85                  # FPR_ADAPTIVE_K: per-request rolling per-draft acceptance rate EMA
+    acc_steps: int = 0                     # FPR_ADAPTIVE_K: decode steps observed for this request
+    narrow_streak: int = 0                 # FPR_ADAPTIVE_K: consecutive narrow steps since last wide probe
     first_pending: bool = False            # async mode: last prefill chunk scheduled, its sampled token not known yet
     uid: int = -1                          # global sequence slot 0 .. max_seqs - 1, stable across rank moves (the
                                            # engine keys rank-independent per-sequence state by it, e.g. the head's
@@ -334,7 +340,7 @@ class StepPlan:
 class RankScheduler:
     def __new__(cls, *a, **k):
         import os as _os
-        if cls is RankScheduler and _os.environ.get("PHYS_CXX_SCHED") == "1" and C1_KMAX <= 3:
+        if cls is RankScheduler and _os.environ.get("PHYS_CXX_SCHED") == "1":
             import sys as _sys                                                   # scheduler behind this Python surface
             _d = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "core", "src", "scheduler")
             if _d not in _sys.path:
@@ -606,6 +612,22 @@ class RankScheduler:
         k1, n = self.g.rows_per_decode_seq, self.c1_n
         if q is None or w.n != k1 or q.forced or not q.c1_wide_ok:
             return
+        if ADAPTIVE_K and q.acc_steps >= 4:
+            # Expected geometric tokens accepted: (1 - p^(k+1)) / (1 - p), compared against marginal step-cost ratio
+            p = min(max(q.acc_ema, 0.05), 0.99)
+            k_base, k_wide = k1 - 1, n - 1
+            e_base = (1.0 - p ** (k_base + 1)) / (1.0 - p)
+            e_wide = (1.0 - p ** (k_wide + 1)) / (1.0 - p)
+            cost_ratio = 1.0 + ADAPTIVE_K_STEP_SLOPE * (k_wide - k_base)
+            if (e_wide / e_base) < cost_ratio * 1.02:
+                q.narrow_streak += 1
+                if q.narrow_streak < ADAPTIVE_K_PROBE_EVERY:
+                    self.stats["c1_narrow_adapt"] = self.stats.get("c1_narrow_adapt", 0) + 1
+                    return
+                q.narrow_streak = 0
+                self.stats["c1_probe_adapt"] = self.stats.get("c1_probe_adapt", 0) + 1
+            else:
+                q.narrow_streak = 0
         before = q.inflight_rows - w.n if self.cfg.async_mode else 0     # rows of the steps still in flight
         if self.g.max_model_len - q.num_computed - before < n:
             return
@@ -1311,6 +1333,14 @@ class RankScheduler:
                 a = min(a, q.max_new_tokens - q.num_output)
                 q.num_computed += a
                 q.num_output += a
+                if w.n > 1:
+                    k_used = w.n - 1
+                    # Infer per-position acceptance rate p from accepted drafts d_acc = a - 1 out of k_used:
+                    # solves E[d_acc] = p + p^2 + ... + p^k; fast exact-enough proxy = (a - 1) / k_used clamped,
+                    # biased upward on full acceptance (a == w.n) so high-acceptance coding stays locked wide.
+                    obs_p = 0.96 if a >= w.n else min(0.95, max(0.0, (a - 1) / float(k_used)))
+                    q.acc_ema = 0.75 * q.acc_ema + 0.25 * obs_p
+                    q.acc_steps += 1
                 if self.cfg.async_mode:
                     q.inflight -= 1
                     q.inflight_rows -= w.n

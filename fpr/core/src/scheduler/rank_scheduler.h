@@ -37,7 +37,10 @@ struct SReq {                         // serve/scheduler.py Request (rid / promp
   int64_t admit_steps_waited = 0;
   std::vector<std::pair<int32_t, std::pair<Rid, int32_t>>> cp_shadows;   // helper rank -> (shadow key, shadow uid), insertion order
   std::vector<std::tuple<int32_t, int64_t, int64_t>> cp_prev_subs;
-  int64_t n_preempt = 0, n_migrate = 0, inflight = 0;
+  int64_t n_preempt = 0, n_migrate = 0, inflight = 0, inflight_rows = 0;
+  bool c1_wide_ok = true;
+  double acc_ema = 0.85;
+  int64_t acc_steps = 0, narrow_streak = 0;
   int32_t pending_migrate_dst = -1;   // async hold-and-migrate: >=0 explicit dst, -2 any best dst, -1 none
   bool first_pending = false;
   int32_t uid = -1;
@@ -132,6 +135,10 @@ class RankScheduler : public IScheduler {
   double lam = 1.0;
   bool paused_new_ = false;
   int64_t private_hash_ = 0;
+  int64_t c1_n = 0;
+  bool adaptive_k = false;
+  double adaptive_k_slope = 0.045;
+  int64_t adaptive_k_probe = 32;
 
   // helpers the replay uses too
   void pf_add(SReq* q);
@@ -141,6 +148,7 @@ class RankScheduler : public IScheduler {
   int64_t& stat(const std::string& k);
   void rebuild_keys(SReq& q);         // after an out-of-band change of images / base hashes
   void setup_image_keys(SReq& q);
+  void c1_widen(StepPlan& plan);
 
  private:
   std::string error_;

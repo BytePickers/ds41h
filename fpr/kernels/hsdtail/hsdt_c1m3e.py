@@ -6,7 +6,7 @@ from __future__ import annotations
 import hsdt as _H
 import hsdt_c1e as _E
 
-C1D3_KINDS = ("s8m_nox2",)
+C1D3_KINDS = ("s8m_nox2", "s8m_nox2_k5", "s8m_nox2_k7")
 
 
 class HSDT(_E.HSDT):

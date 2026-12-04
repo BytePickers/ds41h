@@ -101,7 +101,7 @@ __device__ __noinline__ void engram(int so, int rank, int NR, int c, int col0, i
     return;
   }
   double* red = reinterpret_cast<double*>(S->red);
-  c1eg::inject(E, rank, a.owner, NR, c, col0, ncols, a.xin, a.rsin, S->post, S->comb, red, red + 512, tid);
+  c1eg::inject(E, rank, a.owner, NR, c, col0, ncols, a.xin, a.rsin, S->post, S->comb, red, red + c1eg::NRM * 8 * 12, tid);
   if (tid == 0) S->args.xin = E.zrow, S->args.rsin = E.x1;
   if (tid < NR * 16) {
     const int n = tid >> 4, k = tid & 15;
