@@ -239,10 +239,11 @@ __device__ void e0_consume(const E0Args& E, int rank, int c, int tid, unsigned c
       if (n < NRM) ob[n * 128 + row] = __float2bfloat16_rn(acc[e]);
     }
     cbar();
-    const int s = tid >> 6, n = (tid >> 4) & 3, q = tid & 15;
     const int row0 = 256 * (25 * rank + (hu >> 1)) + 128 * (hu & 1);
-    if (n < E.NR)
+    for (int idx = tid; idx < W * E.NR * 16; idx += CTH) {
+      const int s = idx / (E.NR * 16), n = (idx / 16) % E.NR, q = idx & 15;
       *reinterpret_cast<uint4*>(E.kvd[s][li] + (size_t)n * NO + row0 + 8 * q) = reinterpret_cast<const uint4*>(ob)[n * 16 + q];
+    }
     cbar();
   }
   if (tid == 0) {   // every CTA, both layers (a CTA without a unit contributes nothing): the kv of this CTA is on every GPU

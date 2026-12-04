@@ -7,6 +7,8 @@
 #define C1S_OGMC
 #define C1M_FN_FRAG2
 #define C1M_DENSE_A5 "c1dense_a5_e8.inc"
+#define C1M_DEP_IX
+#define C1M_HOOKS "c1hooks_ix.inc"
 #define C1M_ONLY_FULL
 #define C1M_DEP_B16 113   // (1 wqkv | 16 qb8 | 32 woa8 | 64 wob8; sh = FP8!)
 #define C1M_XN 2
@@ -26,6 +28,9 @@
 #define C1M_OWNSTG
 #define C1M_STF
 #define C1M_LBM
+#define C1IDX_NO_V14
+#define C1IDX_X1IMG
+#define C1IDX_ARRM
 #define C1M_DENSE_A3 "c1dense_a3_l.inc"
 #define C1M_DENSE_F1 "c1dense_f1_l8.inc"
 #define C1M_DENSE_F2 "c1dense_f2_u8.inc"

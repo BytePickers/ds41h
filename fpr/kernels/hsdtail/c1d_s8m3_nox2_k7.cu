@@ -1,5 +1,6 @@
 // R9 C1 DSpark drafter megakernel for k=7 (NRM=8, WIN=128+7=135, TOPK=3, NE=128).
 #define C1M_NRM 8
+#define C1M_NSF 3
 #define C1M_NE 128
 #define C1M_TOPK 3
 #define C1M_WIN 135

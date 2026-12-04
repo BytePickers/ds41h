@@ -23,36 +23,47 @@ __device__ __noinline__ long produce(const Args* ap, int c, long it, uint32_t ri
   const c1ix::IxLayer& X = *static_cast<const c1ix::IxLayer*>(ap->ix);
   int s = (int)((unsigned)it % (unsigned)NS);   // (32-bit: it < 2^32 stages per launch; then incremental)
   unsigned ph = ((unsigned)it / (unsigned)NS) & 1u;
-  const int i = c1ix::x1_tile_of(c), n = c - c1ix::NWK;
+  const int i = c1ix::x1_tile_of(c);
   const int n1 = (part != 2 && !(X.skip & 1) && i >= 0 && i < X.nt1) ? 10 : 0;
   const int n3 = (part != 1 && !(X.skip & 2) && c < c1ix::NWK) ? 5 : 0;
-  const int n2 = (part != 1 && X.kind == 2 && n >= 0 && n < X.NR && c1ix::x2_has_record(X, n)) ? 8 : 0;
   const CUtensorMap* m1 = i < X.ntc ? X.tm : X.tm + 1;
   const int r1 = 16 * (i < X.ntc ? i : i - X.ntc);
-  // one loop over this CTA's chunks: X1 tile (10 x 16 KB), X3 (5 x [8 KB + 48 B]), X2 (8 x 16 KB, the first + 1.5 KB)
-  for (int k = 0; k < n1 + n3 + n2; ++k, ++it) {
-    const bool x1 = k < n1, x3 = !x1 && k < n1 + n3;
-    const int kk = x1 ? k : x3 ? k - n1 : k - n1 - n3;
-    const unsigned bytes = x1 ? 16384u : x3 ? (unsigned)(c1ix::X3_S + 48) : (kk ? 16384u : 16384u + c1ix::X2_XB);
+  // X1 tile (10 x 16 KB) + X3 (5 x [8 KB + 48 B])
+  for (int k = 0; k < n1 + n3; ++k, ++it) {
+    const bool x1 = k < n1;
+    const int kk = x1 ? k : k - n1;
+    const unsigned bytes = x1 ? 16384u : (unsigned)(c1ix::X3_S + 48);
     mb_wait(su32(&S->empty[s]), ph ^ 1u);
     mb_expect(su32(&S->full[s]), bytes);
     const uint32_t b = ring_u + s * STAGE, f = su32(&S->full[s]);
     if (x1) {
       tma3d(b, m1, 0, r1, 8 * kk, f, pol);
-    } else if (x3) {
+    } else {
       tma3d(b, X.tm + 2, 0, 32 * c, 2 * kk, f, pol);
       bulk(b + c1ix::X3_S, X.wq_s + (size_t)c * 48, 48, f, pol);
-    } else {
-      bulk(b, X.wk + (size_t)kk * 16 * 512, 16384, f, pol);
-      if (kk == 0) {
-        bulk(b + c1ix::X2_XO, X.cnorm, 1024, f, pol);
-        bulk(b + c1ix::X2_XO + 1024, X.knorm, 256, f, pol);
-        bulk(b + c1ix::X2_XO + 1280, c1ix::x2_csrow(X, n), 256, f, pol);
-      }
     }
     if (++s == NS) s = 0, ph ^= 1u;
     if (X.tim != nullptr && (k == 0 || k == n1 - 1 || k == n1 + n3 - 1))   // (tests: X1 chunk 0 / last X1 / last X3 issued)
       c1ix::sstamp(X.tim + (size_t)c * 32, k == 0 ? 28 : k == n1 - 1 ? 29 : 30, 0);
+  }
+  // X2 (8 x 16 KB, the first + 1.5 KB) for each row n = (c - NWK) + 4*pass owned by service CTA c
+  if (part != 1 && X.kind == 2 && c >= c1ix::NWK) {
+    for (int n = c - c1ix::NWK; n < X.NR; n += (NCTA - c1ix::NWK)) {
+      if (!c1ix::x2_has_record(X, n)) continue;
+      for (int kk = 0; kk < 8; ++kk, ++it) {
+        const unsigned bytes = kk ? 16384u : 16384u + c1ix::X2_XB;
+        mb_wait(su32(&S->empty[s]), ph ^ 1u);
+        mb_expect(su32(&S->full[s]), bytes);
+        const uint32_t b = ring_u + s * STAGE, f = su32(&S->full[s]);
+        bulk(b, X.wk + (size_t)kk * 16 * 512, 16384, f, pol);
+        if (kk == 0) {
+          bulk(b + c1ix::X2_XO, X.cnorm, 1024, f, pol);
+          bulk(b + c1ix::X2_XO + 1024, X.knorm, 256, f, pol);
+          bulk(b + c1ix::X2_XO + 1280, c1ix::x2_csrow(X, n), 256, f, pol);
+        }
+        if (++s == NS) s = 0, ph ^= 1u;
+      }
+    }
   }
   return it;
 }
@@ -187,17 +198,27 @@ __device__ __noinline__ long front(int so, int c, int tid, int NR, long it, uint
   const bool ksp = !early && !has1;   // IX_KS still to arrive
   if (x2c) {
     arr_m(X.s.cnt, tid, ksp, true, false);
-    c1ix::x2_row(X, c - c1ix::NWK, so + (int)offsetof(Smem, red), tid, R, tid == 0 ? 132u * (X.itick[c] + 1u) : 0u,
-                 tm != nullptr ? tm + 16 : nullptr);
+    const unsigned kst = tid == 0 ? 132u * (X.itick[c] + 1u) : 0u;
+    for (int n = c - c1ix::NWK; n < NR; n += (NCTA - c1ix::NWK)) {
+      c1ix::x2_row(X, n, so + (int)offsetof(Smem, red), tid, R, kst, tm != nullptr ? tm + 16 : nullptr);
+      cbar();
+    }
     c1ix::ix_arr(X.s.cnt, c1ix::IX_K, tid);
   } else {
+    if (c == c1ix::NWK) c1ix::ix_arr(X.s.cnt, c1ix::IX_R0, tid);
     arr_m(X.s.cnt, tid, ksp, true, true);
   }
 #else
   c1ix::ix_arr(X.s.cnt, c1ix::IX_Q, tid);
-  if (X.kind == 2 && c >= c1ix::NWK && c - c1ix::NWK < NR)   // (waits for IX_KS itself, after its ring inputs)
-    c1ix::x2_row(X, c - c1ix::NWK, so + (int)offsetof(Smem, red), tid, R, tid == 0 ? 132u * (X.itick[c] + 1u) : 0u,
-                 tm != nullptr ? tm + 16 : nullptr);
+  if (X.kind == 2 && c >= c1ix::NWK && c - c1ix::NWK < NR) {   // (waits for IX_KS itself, after its ring inputs)
+    const unsigned kst = tid == 0 ? 132u * (X.itick[c] + 1u) : 0u;
+    for (int n = c - c1ix::NWK; n < NR; n += (NCTA - c1ix::NWK)) {
+      c1ix::x2_row(X, n, so + (int)offsetof(Smem, red), tid, R, kst, tm != nullptr ? tm + 16 : nullptr);
+      cbar();
+    }
+  } else if (c == c1ix::NWK) {
+    c1ix::ix_arr(X.s.cnt, c1ix::IX_R0, tid);
+  }
   c1ix::ix_arr(X.s.cnt, c1ix::IX_K, tid);
 #endif
   c1ix::sstamp(tm, 3, tid);

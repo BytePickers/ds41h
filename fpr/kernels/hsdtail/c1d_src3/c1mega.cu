@@ -2890,8 +2890,9 @@ if constexpr (HX) {
     }
 #ifdef C1M_CML
     // C_O is complete here (this CTA waited for it, or its cluster's rank 0 did before the og multicast it waited
-    // for): every combine has read this CTA's unit's m / l; the sentinel back for the next layer
-    if (!landed && AMODE(a) == 3 && c < NR * ANCH && tid < 32) a.aml[(size_t)c * 32 + tid] = __uint_as_float(CML_SENT);
+    // for): every combine has read every unit's m / l; the sentinel back for the next layer (stride 128 covers NR * ANCH > 128, e.g. NRM=8 -> 160 units)
+    if (!landed && AMODE(a) == 3 && tid < 32)
+      for (int u = c; u < NR * ANCH; u += 128) a.aml[(size_t)u * 32 + tid] = __uint_as_float(CML_SENT);
 #endif
     const bf16* ogp = landed ? a.ogl[rank] + (size_t)par * NRM * 8192 : a.og;
     const int gi = c >> 6, tr = (c & 63) * 16;

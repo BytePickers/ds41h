@@ -991,12 +991,23 @@ __device__ __forceinline__ bool kv_rec(const A& a, int n, int j, const uint8_t*&
 struct Smem {
   alignas(16) unsigned long long full[NSMAX], empty[NSMAX], route;
   alignas(16) float red[NCW * 2 * 32 * 4];
-  alignas(16) float yp[NRM][48];
-  alignas(16) bf16 ybf[NRM][48];
-  alignas(16) bf16 Ybf[NRM][TOPK][48];
-  alignas(16) bf16 shbf[NRM][48];
-  alignas(16) bf16 part[NRM][48];
-  alignas(16) float xs[NRM][HC][48];
+  union {
+    struct {
+      alignas(16) bf16 Ybf[NRM][TOPK][48];
+      alignas(16) bf16 shbf[NRM][48];
+      alignas(16) bf16 part[NRM][48];
+    };
+    struct {
+      alignas(16) float yp[NRM][48];
+      alignas(16) bf16 ybf[NRM][48];
+      alignas(16) bf16 qt[NRM][64];      // q_b staging (4 tiles)
+      alignas(16) bf16 ot[16][32];       // attention combine staging (16 heads x 32 dims)
+    };
+  };
+  union {
+    alignas(16) bf16 xs[NRM][HC][48];
+    alignas(16) float kvs_buf[512];
+  };
   alignas(16) float wmax[NCW][NRM];
   alignas(16) float rr[NRM];
 #if defined(C1S_RT1T) || defined(C1M_RT1)
@@ -1020,11 +1031,11 @@ struct Smem {
   alignas(16) int xid[MAXX];
   alignas(16) float xw[MAXX][NRM];
   alignas(16) int xk[MAXX][NRM];
-  alignas(16) bf16 qt[NRM][64];      // q_b staging (4 tiles)
   unsigned bm[NEW], bpre[NEW];       // chosen-expert bitmap (NE bits) and its word prefix counts
   alignas(16) Args args;             // consumers: this layer's arguments
-  alignas(16) bf16 ot[16][32];       // attention combine staging (16 heads x 32 dims)
+#ifdef C1M_INS_OLD
   int m3j[NRM];                      // mode 3: the window index of the new record in each row (-1: none)
+#endif
   static constexpr int M3W = (WIN + 31) / 32;
   int m3w[M3W][NRM];                   // (new insert path) per warp 0..M3W-1: its first window entry holding the new slot
 #ifndef C1M_INS_OLD
@@ -1032,8 +1043,10 @@ struct Smem {
 #endif
   long long xit;                     // (C1M_X16) the ring position the base warps hand to warps 10-17 at C1M_XENTER
   alignas(16) bf16 xinb[NRM][48];    // this CTA's columns of the layer's moe_out: the next layer's A1 input
+#ifdef C1M_ATT_FAST
   long long uoff[AK][2];             // (attention fast path) the CTA's first unit's records: data / scale offsets (-1: none)
   const uint8_t* uoffb[AK];          //   and base pointers; set by the layer-start KV prefetch
+#endif
 #ifdef C1S_OGMC
   alignas(8) unsigned long long ogmb;   // the og multicast's mbarrier: one phase per wo_a layer
   unsigned ogph;                        //   its current parity
@@ -1047,7 +1060,7 @@ struct LayCfg {
   // ring stages (FULL: the attention stage takes the SMEM of one); -DC1M_NSF=n: FULL's ring
   // depth (the NR > 4 builds' SMEM: one 10 KB activation row per row; probe of the ring-depth cost at NR = 4)
 #ifndef C1M_NSF
-#define C1M_NSF (C1M_NRM <= 4 ? 7 : C1M_NRM == 5 ? 6 : C1M_NRM == 6 ? 5 : (C1M_NE <= 128 ? 4 : 3))
+#define C1M_NSF (C1M_NRM <= 4 ? 7 : C1M_NRM == 5 ? 6 : C1M_NRM == 6 ? 5 : 4)
 #endif
   static constexpr int NS = FULL ? C1M_NSF : (NRM <= 4 && STAGE <= 20480 ? NSMAX : (NRM <= 6 ? 6 : 4));
   static constexpr int ATTX = FULL ? (2 * NRM * NE * 4 > 22528 ? 24576 : 22528) : 0;  // extra SMEM after the image region (attention scratch)
@@ -1210,11 +1223,11 @@ __device__ __forceinline__ void cons_layer(const Args* __restrict__ al, const in
 #pragma unroll
 #ifdef C1S_GPF
       for (int cc = 0; cc < HC; ++cc)
-        rv[cc] = xsin ? S.xs[n][cc][j]
+        rv[cc] = xsin ? __bfloat162float(S.xs[n][cc][j])
                       : xred ? __bfloat162float(reinterpret_cast<const bf16*>(S.red)[(n * HC + cc) * 48 + j])
                              : __bfloat162float(rsx[((size_t)n * HC + cc) * D + col]);
 #else
-      for (int cc = 0; cc < HC; ++cc) rv[cc] = xsin ? S.xs[n][cc][j] : __bfloat162float(rsx[((size_t)n * HC + cc) * D + col]);
+      for (int cc = 0; cc < HC; ++cc) rv[cc] = xsin ? __bfloat162float(S.xs[n][cc][j]) : __bfloat162float(rsx[((size_t)n * HC + cc) * D + col]);
 #endif
       float x[HC];
 #pragma unroll
@@ -1224,7 +1237,7 @@ __device__ __forceinline__ void cons_layer(const Args* __restrict__ al, const in
         for (int cc = 0; cc < HC; ++cc) v = fmaf(S.comb[n][cc * HC + jj], rv[cc], v);
         const bf16 hb = __float2bfloat16_rn(v);
         x[jj] = __bfloat162float(hb);
-        S.xs[n][jj][j] = x[jj];
+        S.xs[n][jj][j] = hb;
         xo[((size_t)n * HC + jj) * D + col] = hb;
       }
       float ai = 0.f;
@@ -1283,7 +1296,7 @@ __device__ __forceinline__ void cons_layer(const Args* __restrict__ al, const in
           if (j < ncols) {
             float xv[NRM];
 #pragma unroll
-            for (int n = 0; n < NRM; ++n) xv[n] = S.xs[n][cc][j];
+            for (int n = 0; n < NRM; ++n) xv[n] = __bfloat162float(S.xs[n][cc][j]);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
               const int m = w + NCW * q;
@@ -1329,7 +1342,7 @@ __device__ __forceinline__ void cons_layer(const Args* __restrict__ al, const in
           const int jc = ok ? j : 0;
           float xv[NRM];
 #pragma unroll
-          for (int n = 0; n < NRM; ++n) xv[n] = S.xs[n][cc][jc];
+          for (int n = 0; n < NRM; ++n) xv[n] = __bfloat162float(S.xs[n][cc][jc]);
 #pragma unroll
           for (int q = 0; q < 3; ++q) {
             const float fv = fs[C1M_FNI(w + NCW * q, cc, jc)];
@@ -1835,7 +1848,7 @@ if constexpr (HX) {   // hook 7: after A2, before A3 (the image = A2's output fo
 #ifdef C1M_INS_OLD
     {
       if (a.do_insert && c >= NWK && c - NWK < NR) {   // service CTA 128 + n: row n's kv norm + RoPE + window record
-        float* kvs = &S.xs[0][0][0];  // 512 floats of scratch
+        float* kvs = S.kvs_buf;  // 512 floats of scratch
         for (int n = c - NWK; n == c - NWK; ++n) {
           const long long slot = __ldg(a.own + n);
           if (slot < 0) continue;  // uniform
@@ -1936,7 +1949,7 @@ if constexpr (HX) {   // hook 7: after A2, before A3 (the image = A2's output fo
     for (int n = c - NWK; c >= NWK && n < NR; n += NCTA - NWK) {
       const bool push = AMODE(a) == 3 && rank == a.owner;
       const long long slot = (a.do_insert || push) ? __ldg(a.own + n) : -1;
-      uint8_t* const rec = reinterpret_cast<uint8_t*>(&S.xs[0][0][0]);   // 576 data + 8 scale bytes
+      uint8_t* const rec = reinterpret_cast<uint8_t*>(S.kvs_buf);   // 576 data + 8 scale bytes
       if (push && w < Smem::M3W) {   // the window index of the new slot in each row: warp w's first hit (lanes = entries)
         for (int i = 0; i < NR; ++i) {
           const bool hit = slot >= 0 && tid < WIN && tid < __ldg(a.sl + i) && (long long)__ldg(a.si + i * a.si_rs + tid) == slot;
@@ -2890,12 +2903,43 @@ if constexpr (HX) {
     }
 #ifdef C1M_CML
     // C_O is complete here (this CTA waited for it, or its cluster's rank 0 did before the og multicast it waited
-    // for): every combine has read this CTA's unit's m / l; the sentinel back for the next layer
-    if (!landed && AMODE(a) == 3 && c < NR * ANCH && tid < 32) a.aml[(size_t)c * 32 + tid] = __uint_as_float(CML_SENT);
+    // for): every combine has read every unit's m / l; the sentinel back for the next layer (stride 128 covers NR * ANCH > 128, e.g. NRM=8 -> 160 units)
+    if (!landed && AMODE(a) == 3 && tid < 32)
+      for (int u = c; u < NR * ANCH; u += 128) a.aml[(size_t)u * 32 + tid] = __uint_as_float(CML_SENT);
 #endif
     const bf16* ogp = landed ? a.ogl[rank] + (size_t)par * NRM * 8192 : a.og;
     const int gi = c >> 6, tr = (c & 63) * 16;
-    {   // og group gi -> f16 x 2^p image; NR x 512 chunks, thread tid: chunk tid + 256 j (2 per row), loads first
+    if (B16(a, woaT16, 1) || B16(a, woa8, 5)) {   // bf16 wo_a (srv8x: or its exact in-register dequant): the natural bf16 image
+#ifdef C1S_OGMC
+      if (landed)   // when !landed, C1S_OGMC already landed the natural bf16 og rows in imgp
+#endif
+      {
+        constexpr int NJ = NRM * 512 / CTH;
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+          const int i = tid + CTH * j, n = i >> 9, c8 = i & 511;
+          if (n < NR) {
+            const uint4* src = (const uint4*)(ogp + (size_t)n * 8192 + 4096 * gi) + c8;
+            uint4 u;
+            if (landed) {   // poll the owner's o slice (lamport)
+              bool ok;
+              const unsigned long long t0_ = (tim && tid == 0) ? gtime() : 0ull;
+              do {
+                u = ld_vol4(src);
+                const unsigned uu[4] = {u.x, u.y, u.z, u.w};
+                ok = true;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) ok = ok && (uu[k] & 0xffffu) != 0x8000u && (uu[k] >> 16) != 0x8000u;
+              } while (!ok);
+              if (tim && tid == 0) st_b += gtime() - t0_;
+            } else {
+              u = __ldcg(src);
+            }
+            *(uint4*)(imgp + n * IMS + 16 * c8) = u;
+          }
+        }
+      }
+    } else {   // og group gi -> f16 x 2^p image; NR x 512 chunks, thread tid: chunk tid + 256 j (2 per row), loads first
       constexpr int NJ = NRM * 512 / CTH;
       uint4 v[NJ];
       float mx[NRM] = {0.f, 0.f, 0.f, 0.f};
@@ -2926,27 +2970,19 @@ if constexpr (HX) {
           }
         }
       }
-      if (B16(a, woaT16, 1) || B16(a, woa8, 5)) {   // bf16 wo_a (srv8x: or its exact in-register dequant): the natural bf16 image
 #pragma unroll
-        for (int j = 0; j < NJ; ++j) {
-          const int i = tid + CTH * j, n = i >> 9, c8 = i & 511;
-          if (n < NR) *(uint4*)(imgp + n * IMS + 16 * c8) = v[j];
-        }
-      } else {
+      for (int j = 0; j < NJ; ++j) {
+        const int n = (tid + CTH * j) >> 9;
+        const float b = bmax8(v[j]);
 #pragma unroll
-        for (int j = 0; j < NJ; ++j) {
-          const int n = (tid + CTH * j) >> 9;
-          const float b = bmax8(v[j]);
+        for (int q = 0; q < NRM; ++q)   // (static indices: mx stays in registers)
+          if (q == n && q < NR) mx[q] = fmaxf(mx[q], b);
+      }
+      rowp(mx);
 #pragma unroll
-          for (int q = 0; q < NRM; ++q)   // (static indices: mx stays in registers)
-            if (q == n && q < NR) mx[q] = fmaxf(mx[q], b);
-        }
-        rowp(mx);
-#pragma unroll
-        for (int j = 0; j < NJ; ++j) {
-          const int i = tid + CTH * j, n = i >> 9, c8 = i & 511;
-          if (n < NR) *(uint4*)(imgp + n * IMS + 16 * c8) = p8_f16(v[j], pow2i(S.pv[n]));
-        }
+      for (int j = 0; j < NJ; ++j) {
+        const int i = tid + CTH * j, n = i >> 9, c8 = i & 511;
+        if (n < NR) *(uint4*)(imgp + n * IMS + 16 * c8) = p8_f16(v[j], pow2i(S.pv[n]));
       }
     }
     cbar();

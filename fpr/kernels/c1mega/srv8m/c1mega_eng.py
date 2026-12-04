@@ -109,7 +109,7 @@ class C1Mega:
         if self.ixm:
             assert getattr(self.X, "has_phases", lambda: False)(), "C1M_IX=1 needs a c1mega build with the layer phases"
             import c1idx_host
-            self.ix = c1idx_host.C1Idx(eng, log=log)
+            self.ix = c1idx_host.C1Idx(eng, log=log, nrm=self.NRM)
         special = set() if self.ixm else set(index_layers) | (set(engram_layers) if engram_on else set())
         # C1M_CUT: "none" = no run break at the engine's launch split (ENG_LAUNCH_SPLIT's layer 15)
         # with C1M_IX=1 ONE launch per GPU for layers 0..39 (graph L's piece 0 then holds the whole launch, piece 1 only

@@ -22,10 +22,14 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
+#ifndef C1M_NRM
+#define C1M_NRM 4
+#endif
 namespace c1ix {
-constexpr int NRM = 4, HEADS = 32, HD = 128, TILE = 64, BLK = 8, TOPK = 512, CAND_K = 2048;
+constexpr int NRM = C1M_NRM, HEADS = 32, HD = 128, TILE = 64, BLK = 8, TOPK = 512, CAND_K = 2048;
+static_assert(NRM == 4 || (NRM >= 5 && NRM <= 8), "c1ix: NRM in {4..8}");
 constexpr int CTH = 256;                       // consumer threads (8 warps, 2 warpgroups)
-constexpr int QIMG = NRM * HEADS * HD;         // Q image bytes (SW128, 128 rows x 128 B)
+constexpr int QIMG = NRM * HEADS * HD;         // Q image bytes (SW128, NRM * 32 rows x 128 B)
 constexpr uint32_t NEG_INF_KEY = 0x007fffffu;  // ukey(-inf)
 constexpr uint32_t POS_INF_KEY = 0xff800000u;  // ukey(+inf)
 // selection scratch (shared memory, 16-B aligned): the histograms (per-warp 256-bin or one 4,096-bin), scan words, the
@@ -56,7 +60,7 @@ constexpr int SC_HIST = 0, SC_WS = SC_HIST + 2 * RS_BINS * 4, SC_MISC = SC_WS + 
 // counters (unsigned [IX_N], monotonic, targets 132 x the index-layer epoch `icall` of the CTA: every CTA arrives once
 // per index layer on each, owner GPU only): X1 done (ks / weights_proj), X3 done (q), X2 done (new keys), logits, top-k,
 // (v14) the distributed selection's candidate lists complete
-enum { IX_LG = 0, IX_SEL = 1, IX_KS = 2, IX_Q = 3, IX_K = 4, IX_CL = 5, IX_N = 8 };
+enum { IX_LG = 0, IX_SEL = 1, IX_KS = 2, IX_Q = 3, IX_K = 4, IX_CL = 5, IX_R0 = 6, IX_N = 8 };
 // v14 distributed selection (see ds_stage1): digits = the top 11 bits of the order-preserving key; global scratch IdxArgs
 // dsc (u32 words, zero at allocation; each user zeroes what it used): DS_H element-digit histograms [NRM][2048], DS_HB
 // block-max-digit histograms (layer 20), DS_H2 (v14b) the level-2 histograms of the 8 rows (the next 11 bits of the keys in
@@ -154,11 +158,11 @@ __device__ __forceinline__ void load_q(const IdxArgs& a, char* qimg, float* sw, 
 }
 
 // One 64-key tile (positions t0 .. t0 + 63) on the calling warpgroup (wq = warp in the group). kv: smem address of the
-// SW128 values tile, sc: its 64 fp32 scales, qimg: smem address of the Q image, sw: weights [4][32] (smem), n: the rows'
-// lengths (rows >= NR: 0).
+// SW128 values tile, sc: its 64 fp32 scales, qimg: smem address of the 4-row Q image (rows r0 .. r0 + 3), sw: weights [4][32]
+// (smem), n: the rows' lengths (rows >= NR: 0). r0: row group base (0 or 4 for NRM > 4).
 __device__ __noinline__ void logits_tile(const IdxArgs& a, uint32_t kv, int sco, uint32_t qimg, int swo, int t0,
                                          const int (&n)[NRM], int wq, int lane, int only_row = -1, int pb0 = -1,
-                                         int pb1 = -1, int umo = -1, int hso = -1, int hbo = -1) {
+                                         int pb1 = -1, int umo = -1, int hso = -1, int hbo = -1, int r0 = 0) {
   // (v14: umo >= 0 union mode, the tile's 8 map entries {block, compact index of rows 0..3 or -1} at smem offset umo;
   // hso / hbo >= 0: stage 0 of the distributed selection, the stored keys' digits / the block maxima's digits counted in
   // the CTA's shared histograms, u16- / u8-packed)
@@ -178,9 +182,9 @@ __device__ __noinline__ void logits_tile(const IdxArgs& a, uint32_t kv, int sco,
   wg_wait0();
 #pragma unroll
   for (int i = 0; i < 64; ++i) wg_fence(acc[i]);
-  float ov0[NRM], ov1[NRM];
+  float ov0[4], ov1[4];
 #pragma unroll
-  for (int r = 0; r < NRM; ++r) {   // (verbatim DeepGEMM / fcand8 epilogue)
+  for (int r = 0; r < 4; ++r) {   // (verbatim DeepGEMM / fcand8 epilogue, 4 rows per wgmma_m64n128k32)
     float weights[HEADS / 4];
 #pragma unroll
     for (int j = 0; j < HEADS / 4; ++j) weights[j] = sw[r * HEADS + (j / 2) * 8 + (j & 1) + t4 * 2];
@@ -202,13 +206,13 @@ __device__ __noinline__ void logits_tile(const IdxArgs& a, uint32_t kv, int sco,
     }
     ov0[r] = v_0, ov1[r] = v_1;
   }
-  // lane t4 stores row t4 (the quad's lanes hold the same reduced values). Dense: positions p0 = t0 + 16 wq + g, p1 =
-  // p0 + 8, stored at the position. Compact (only_row = r, lanes t4 = r): the warp's candidate blocks start at positions
+  // lane t4 stores row r0 + t4 (the quad's lanes hold the same reduced values). Dense: positions p0 = t0 + 16 wq + g, p1 =
+  // p0 + 8, stored at the position. Compact (only_row = r, lanes r0 + t4 = r): the warp's candidate blocks start at positions
   // pb0 / pb1, stored at compact index t0 + 16 wq + g (+ 8): row r's candidate tile t0 / 64.
-  const int rr = t4;
-  const float w0 = rr == 0 ? ov0[0] : rr == 1 ? ov0[1] : rr == 2 ? ov0[2] : ov0[3];
-  const float w1 = rr == 0 ? ov1[0] : rr == 1 ? ov1[1] : rr == 2 ? ov1[2] : ov1[3];
-  const int nr = rr == 0 ? n[0] : rr == 1 ? n[1] : rr == 2 ? n[2] : n[3];
+  const int rr = r0 + t4;
+  const float w0 = t4 == 0 ? ov0[0] : t4 == 1 ? ov0[1] : t4 == 2 ? ov0[2] : ov0[3];
+  const float w1 = t4 == 0 ? ov1[0] : t4 == 1 ? ov1[1] : t4 == 2 ? ov1[2] : ov1[3];
+  const int nr = rr < NRM ? n[rr] : 0;
   int i0 = t0 + 16 * wq + g, i1 = i0 + 8;   // store indices
   bool v0, v1;
   int ub0 = -1, ub1 = -1, uc0 = -1, uc1 = -1;   // (union mode: the warp's 2 blocks, row rr's compact block indices)
@@ -1516,11 +1520,13 @@ constexpr int NWK = 128;                       // c1mega's worker CTAs (X3: 32 r
 constexpr int X3_S = 8192;                     // X3 stage: [2 kblocks][32 rows][128 B], then the row block's 48 scale bytes
 constexpr int IMS = DM * 2 + 64;               // c1mega's activation image row stride (bytes)
 // X4 scratch layout (shared memory, >= XS_BYTES, 1024-aligned): 2 key tiles + scales, the Q image, the weights, an mbarrier
-constexpr int XS_T0 = 0, XS_SC = 16384, XS_Q = 17408, XS_W = XS_Q + QIMG, XS_MB = 63736, XS_BYTES = 63744;
-// the q quant's inputs, staged before the key tiles arrive: q rows 0, 1 (bf16, 8 KB each) at XS_T0, rows 2, 3 at XS_QS,
-// weights_proj [4][32] bf16 at XS_WB, the rows' cos / sin (4 x 64 fp32) at XS_CS
-constexpr int XS_QS = XS_W + 512, XS_WB = XS_QS + 16384, XS_CS = XS_WB + 256;
-static_assert(XS_W + 512 <= XS_MB && SC_BYTES <= XS_MB && XS_CS + 1024 <= XS_MB, "x4 scratch");
+constexpr int XS_T0 = 0, XS_SC = 16384, XS_Q = 17408, XS_W = XS_Q + QIMG;
+// the q quant's inputs, staged 4 rows at a time before the key tiles arrive: local rows 0, 1 (bf16, 8 KB each) at XS_T0,
+// local rows 2, 3 at XS_QS, weights_proj [NRM][32] bf16 at XS_WB, the rows' cos / sin (NRM x 64 fp32) at XS_CS
+constexpr int XS_QS = XS_W + NRM * 128, XS_WB = XS_QS + 16384, XS_CS = XS_WB + NRM * 64;
+constexpr int XS_MB = (NRM <= 4 ? 63736 : ((XS_CS + NRM * 256 + 15) & ~15));
+constexpr int XS_BYTES = XS_MB + 8;
+static_assert(XS_W + NRM * 128 <= XS_MB && SC_BYTES <= XS_MB && XS_CS + NRM * 256 <= XS_MB, "x4 scratch");
 
 struct IxLayer {
   IdxArgs s;                  // X4 / X5 (s.q8 / s.wo: optional debug copies of the Q image (unswizzled) and the weights)
@@ -1562,7 +1568,11 @@ __device__ __forceinline__ int x1_tile_of(int c) { return c >= X1C0 && c < X1C0 
 // CTA 127 down: layer 20's 34 tiles on 94..127, clear of the logits CTAs 0..64 of an 8K row)
 // the caller's SMEM weight ring (c1mega's: STAGE-byte stages, full / empty mbarrier arrays, empty count = 8 warps), by value:
 // the phases return the advanced `it`
-constexpr int RING_STAGE = 20480;
+#ifdef C1M_STAGEF
+constexpr int RING_STAGE = C1M_STAGEF;
+#else
+constexpr int RING_STAGE = (C1M_NRM <= 4 ? 20480 : C1M_NRM == 5 ? 21504 : C1M_NRM == 6 ? 22528 : C1M_NRM == 7 ? 23552 : 24576);
+#endif
 struct Ring {
   uint32_t base, full, empty;   // shared addresses: stage 0, full[0], empty[0] (8-B mbarriers)
   int ns;
@@ -1902,7 +1912,11 @@ __device__ void x2_row(const IxLayer& L, int n, int smo, int tid, Ring& R, unsig
 #pragma unroll
     for (int j = 0; j < 4; ++j) pq[j] = __ldcg(prv + tid + CTH * j);
   }
-  if (ratio == 2 && rs >= 0) {   // ring tail store (the chunk's rows: <= 4 < 8, so no row of this chunk is read after its store)
+  // NRM == 8: row 7's ring slot ((pos[0] + 7) & 7) aliases row 0's previous ring slot ((pos[0] - 1) & 7).
+  // Row 0 (CTA 128) signals IX_R0 after reading L.ring (every index layer keeps IX_R0 == icall); row 7 waits before writing L.ring.
+  if (n == 0) ix_arr(L.s.cnt, IX_R0, tid);
+  if (ratio == 2 && n == 7) ix_spin(L.s.cnt, IX_R0, kst / 132u, tid);
+  if (ratio == 2 && rs >= 0) {   // ring tail store
     float* dst = L.ring + (rs >> 3) * L.ring_stride + (rs & 7) * 1024;
 #pragma unroll
     for (int j = 0; j < 4; ++j) dst[tid + CTH * j] = kq[j];
@@ -2039,28 +2053,33 @@ __device__ void x2_row(const IxLayer& L, int n, int smo, int tid, Ring& R, unsig
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
 }
-__device__ __forceinline__ uint32_t xs_qrow(int r) { return r < 2 ? XS_T0 + r * 8192 : XS_QS + (r - 2) * 8192; }
-__device__ __forceinline__ void x3b_stage(const IxLayer& L, uint32_t sb, uint32_t mb, int tid) {
-  // thread 0: the NR q rows (8 KB each) + weights_proj (256 B) by cp.async.bulk on the X4 mbarrier (its phase 0; written
-  // by other CTAs' generic stores: proxy fence after the acquire); every thread waits
+__device__ __forceinline__ uint32_t xs_qrow(int rl) { return rl < 2 ? XS_T0 + rl * 8192 : XS_QS + (rl - 2) * 8192; }
+__device__ __forceinline__ void x3b_stage(const IxLayer& L, uint32_t sb, uint32_t mb, int tid, int grp = 0) {
+  // thread 0: up to 4 q rows of group grp (8 KB each) + weights_proj (L.NR * 64 B on grp == 0) by cp.async.bulk on the X4 mbarrier
+  const int r0 = 4 * grp;
+  const int nrg = L.NR - r0 > 4 ? 4 : (L.NR > r0 ? L.NR - r0 : 0);
+  const unsigned wbytes = grp == 0 ? (unsigned)(L.NR * 64) : 0u;
   if (tid == 0) {
-    asm volatile("fence.proxy.async.global;" ::: "memory");
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(mb), "r"((unsigned)(L.NR * 8192 + 256)) : "memory");
-    for (int r = 0; r < L.NR; ++r)
-      asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 8192, [%2];" ::"r"(sb + xs_qrow(r)),
-                   "l"(L.q + (size_t)r * QN), "r"(mb)
+    if (grp == 0) asm volatile("fence.proxy.async.global;" ::: "memory");
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(mb), "r"((unsigned)(nrg * 8192) + wbytes) : "memory");
+    for (int rl = 0; rl < nrg; ++rl)
+      asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 8192, [%2];" ::"r"(sb + xs_qrow(rl)),
+                   "l"(L.q + (size_t)(r0 + rl) * QN), "r"(mb)
                    : "memory");
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 256, [%2];" ::"r"(sb + XS_WB),
-                 "l"(L.wbuf), "r"(mb)
-                 : "memory");
+    if (wbytes)
+      asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(sb + XS_WB),
+                   "l"(L.wbuf), "r"(wbytes), "r"(mb)
+                   : "memory");
   }
-  asm volatile("{\n .reg .pred p;\n LAB_XS%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n @!p bra LAB_XS%=;\n}" ::"r"(mb)
+  const unsigned par = (unsigned)(grp & 1);
+  asm volatile("{\n .reg .pred p;\n LAB_XS%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra LAB_XS%=;\n}" ::"r"(mb),
+               "r"(par)
                : "memory");
 }
-__device__ void x3b_quant(const IxLayer& L, int so, int tid) {
+__device__ void x3b_quant(const IxLayer& L, int so, int tid, int grp = 0) {
   char* scr = sptr<char>(so);
   // half-warp per (row, head): lane l (of 16) holds dims 8 l .. 8 l + 7 (16 B), RoPE pairs 4 l - 32 .. 4 l - 29 (l >= 8)
-  const int lane = tid & 31, w = tid >> 5, hw = lane >> 4, l = lane & 15;
+  const int lane = tid & 31, w = tid >> 5, hw = lane >> 4, l = lane & 15, r0 = 4 * grp;
   char* qimg = scr + XS_Q;
   float* sw = reinterpret_cast<float*>(scr + XS_W);
   const float* css = reinterpret_cast<const float*>(scr + XS_CS);
@@ -2073,15 +2092,16 @@ __device__ void x3b_quant(const IxLayer& L, int so, int tid) {
   float4 c4a[4], s4a[4];
 #pragma unroll
   for (int iv = 0; iv < 4; ++iv) {
-    const int it = it0 + iv, r = it >> 1, h = w + 16 * (it & 1) + 8 * hw;
-    qva[iv] = *reinterpret_cast<const uint4*>(scr + xs_qrow(r) + h * 256 + l * 16);
+    const int it = it0 + iv, rl = it >> 1, r = r0 + rl, h = w + 16 * (it & 1) + 8 * hw;
+    qva[iv] = *reinterpret_cast<const uint4*>(scr + xs_qrow(rl) + h * 256 + l * 16);
     const int lc = l >= 8 ? l : 8;   // (lanes < 8: no RoPE; a valid address, unused)
-    c4a[iv] = *reinterpret_cast<const float4*>(css + r * 64 + 4 * lc - 32);
-    s4a[iv] = *reinterpret_cast<const float4*>(css + r * 64 + 4 * lc);
+    const int rc = r < NRM ? r : 0;
+    c4a[iv] = *reinterpret_cast<const float4*>(css + rc * 64 + 4 * lc - 32);
+    s4a[iv] = *reinterpret_cast<const float4*>(css + rc * 64 + 4 * lc);
   }
 #pragma unroll
   for (int iv = 0; iv < 4; ++iv) {
-    const int it = it0 + iv, r = it >> 1, h = w + 16 * (it & 1) + 8 * hw, ph = 32 * r + h;
+    const int it = it0 + iv, rl = it >> 1, r = r0 + rl, h = w + 16 * (it & 1) + 8 * hw, ph = 32 * r + h;
     const uint4 qv = qva[iv];
     float x[8];
     const unsigned u[4] = {qv.x, qv.y, qv.z, qv.w};
@@ -2112,13 +2132,15 @@ __device__ void x3b_quant(const IxLayer& L, int so, int tid) {
     for (int k = 0; k < 4; ++k) pk[k] = ok ? f2e4m3x2(__fmul_rn(x[2 * k], inv), __fmul_rn(x[2 * k + 1], inv)) : 0u;
     const uint2 v = make_uint2((pk[0] & 0xffffu) | (pk[1] << 16), (pk[2] & 0xffffu) | (pk[3] << 16));
     const int j = l >> 1;   // 16-B chunk j of the 128-B row, this lane's half of it
-    *reinterpret_cast<uint2*>(qimg + ph * 128 + ((j ^ (ph & 7)) << 4) + (l & 1) * 8) = v;
-    if (L.s.q8) reinterpret_cast<uint2*>(const_cast<uint8_t*>(L.s.q8))[ph * 16 + l] = v;
-    if (l == 0) {
-      // (w * fp32(softmax_scale * head_scale) = 2^-6) * q_scale (the CuTe kernel's statement)
-      const float wv = ok ? __fmul_rn(__fmul_rn(__bfloat162float(wbs[r * HEADS + h]), 0.015625f), sc) : 0.f;
-      sw[ph] = wv;
-      if (L.s.wo) const_cast<float*>(L.s.wo)[ph] = wv;
+    if (r < NRM) {
+      *reinterpret_cast<uint2*>(qimg + ph * 128 + ((j ^ (ph & 7)) << 4) + (l & 1) * 8) = v;
+      if (L.s.q8) reinterpret_cast<uint2*>(const_cast<uint8_t*>(L.s.q8))[ph * 16 + l] = v;
+      if (l == 0) {
+        // (w * fp32(softmax_scale * head_scale) = 2^-6) * q_scale (the CuTe kernel's statement)
+        const float wv = ok ? __fmul_rn(__fmul_rn(__bfloat162float(wbs[r * HEADS + h]), 0.015625f), sc) : 0.f;
+        sw[ph] = wv;
+        if (L.s.wo) const_cast<float*>(L.s.wo)[ph] = wv;
+      }
     }
   }
   }
@@ -2136,9 +2158,12 @@ constexpr int XS_UB = 0, XS_UP = XS_UB + NRM * UNW * 4;        // bitmaps [NRM][
 constexpr int XS_UM = XS_CS + 1024, UM_T = 8;                  // map: 8 local tiles (T <= 1,024: <= 4 rounds)
 constexpr int XS_HE = XS_QS, XS_HBK = XS_CS + 1024;            // v14 stage-0 histograms: elements (16 KB, after the q
                                                                // quant), block maxima (8 KB, layer 20 only)
+#ifndef C1IDX_NO_V14
+static_assert(NRM == 4, "v14 union tiles require NRM == 4; define C1IDX_NO_V14 for NRM > 4");
 static_assert(SC_DS + SD_N * 4 <= XS_MB && SC_LKEY % 8 == 0 && XS_HE % 16 == 0 && XS_HBK % 16 == 0 && XS_UP + 5 * (UNW + 1) * 4 <= XS_CS && XS_UM + UM_T * 8 * 5 * 4 <= XS_MB && XS_HE + 16384 <= XS_WB &&
                   XS_HBK + 8192 <= XS_MB && UM_T * 8 * 5 + 2 <= UMC_W,
               "v14 scratch");
+#endif
 __device__ __noinline__ int ub_build(const IdxArgs& a, int so, int NR, int nbmax, int c, int tid) {
   char* scr = sptr<char>(so);
   unsigned* bm = reinterpret_cast<unsigned*>(scr + XS_UB);
@@ -2309,12 +2334,13 @@ __device__ void x45(const IxLayer& L, int so, unsigned icall, int c, int tid, un
     return r;
   };
   const uint32_t sbase = (uint32_t)__cvta_generic_to_shared(scr), mb = sbase + XS_MB;
+  const int ngrp = (L.NR + 3) >> 2;
   if (2 * c < T) {
-    if (tid == 0) {   // the X4 mbarrier: phase 0 = the q staging, then one phase per key-tile round
+    if (tid == 0) {   // the X4 mbarrier: phases 0 .. ngrp-1 = the q staging, then one phase per key-tile round
       asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(mb) : "memory");
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
-    if (tid < 4 * 16) {   // the rows' cos / sin (inputs of the launch) while the X1 / X3 counters fill
+    if (tid < NRM * 16) {   // the rows' cos / sin (inputs of the launch) while the X1 / X3 counters fill
       const int r = tid >> 4, k = tid & 15;
       float4 v = make_float4(1.f, 1.f, 1.f, 1.f);
       if (r < L.NR) v = __ldg(reinterpret_cast<const float4*>(L.cos_sin + (size_t)__ldg(L.pos + r) * 64) + k);
@@ -2324,9 +2350,12 @@ __device__ void x45(const IxLayer& L, int so, unsigned icall, int c, int tid, un
     spin(IX_KS, 132u * icall);
     spin(IX_Q, 132u * icall);
     sstamp(st, 0, tid);
-    x3b_stage(L, sbase, mb, tid);
-    sstamp(st, 6, tid);
-    x3b_quant(L, so, tid);
+    for (int grp = 0; grp < ngrp; ++grp) {
+      x3b_stage(L, sbase, mb, tid, grp);
+      if (grp == 0) sstamp(st, 6, tid);
+      x3b_quant(L, so, tid, grp);
+      if (grp + 1 < ngrp) cbar();
+    }
     sstamp(st, 1, tid);
     if (L.kind == 2) spin(IX_K, 132u * icall);
     sstamp(st, 2, tid);
@@ -2381,21 +2410,25 @@ __device__ void x45(const IxLayer& L, int so, unsigned icall, int c, int tid, un
         }
       }
       asm volatile("{\n .reg .pred p;\n LAB_X4%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra LAB_X4%=;\n}" ::"r"(mb),
-                   "r"((unsigned)((round + 1) & 1))
+                   "r"((unsigned)((round + ngrp) & 1))
                    : "memory");
-      if (t2 + wg < T && !cmode)
-        logits_tile(a, sbase + XS_T0 + wg * 8192, so + XS_SC + wg * 256, sbase + XS_Q, so + XS_W, TILE * (t2 + wg), n, wq,
-                    lane, -1, -1, -1, -1, hso, hbo);
+      if (t2 + wg < T && !cmode) {
+        for (int grp = 0; grp < ngrp; ++grp)
+          logits_tile(a, sbase + XS_T0 + wg * 8192, so + XS_SC + wg * 256,
+                      sbase + XS_Q + grp * 4 * HEADS * HD, so + XS_W + grp * 4 * HEADS * 4,
+                      TILE * (t2 + wg), n, wq, lane, -1, -1, -1, -1, hso, hbo, 4 * grp);
+      }
       if (t2 + wg < T && umode)
         logits_tile(a, sbase + XS_T0 + wg * 8192, so + XS_SC + wg * 256, sbase + XS_Q, so + XS_W, 0, n, wq, lane, -1, -1, -1,
-                    so + XS_UM + (2 * round + wg) * 8 * 5 * 4, hso, -1);
+                    so + XS_UM + (2 * round + wg) * 8 * 5 * 4, hso, -1, 0);
       if (t2 + wg < T && cmode && !umode) {
         int j0;
-        const int r = tile_row(t2 + wg, j0), jb = j0 + 2 * wq;
+        const int r = tile_row(t2 + wg, j0), jb = j0 + 2 * wq, r0 = r & ~3;
         const int pb0 = jb < cnt[r] ? 8 * __ldcg(a.cblk + r * CAND_K + jb) : -1;
         const int pb1 = jb + 1 < cnt[r] ? 8 * __ldcg(a.cblk + r * CAND_K + jb + 1) : -1;
-        logits_tile(a, sbase + XS_T0 + wg * 8192, so + XS_SC + wg * 256, sbase + XS_Q, so + XS_W, 8 * j0, n, wq, lane, r,
-                    pb0, pb1, -1, hso, -1);
+        logits_tile(a, sbase + XS_T0 + wg * 8192, so + XS_SC + wg * 256,
+                    sbase + XS_Q + r0 * HEADS * HD, so + XS_W + r0 * HEADS * 4,
+                    8 * j0, n, wq, lane, r, pb0, pb1, -1, hso, -1, r0);
       }
       cbar();   // the tiles are read before the next round's copies
     }

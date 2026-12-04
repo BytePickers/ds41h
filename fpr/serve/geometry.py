@@ -8,6 +8,7 @@ they were validated on.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------------------------- model (text_config)
@@ -24,7 +25,7 @@ CANDIDATES = 2048 * 8                          # 16,384 candidate positions
 LAST_KV_SOURCE = 20                            # prefill: layers 21..39 run on each request's last 128 rows only
 INDEX_TOPK = 512
 INDEX_HEADS, INDEX_DIM = 32, 128
-SPEC_K = 3                                     # DSpark draft tokens per decode step (production THROUGHPUT line)
+SPEC_K = int(os.environ.get("FPR_SPEC_K", "3") or 3)  # DSpark draft tokens per decode step (FPR_SPEC_K)
 MAX_MODEL_LEN = 655_360                        # production --max-model-len
 
 KV_RECORD_B = 584       # fp8_ds_mla on sm90: 448 fp8 NoPE + 64 bf16 RoPE + 7 ue8m0 scales + 1 pad (data rows, then scale rows)

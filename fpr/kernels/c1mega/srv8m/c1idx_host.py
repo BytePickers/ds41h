@@ -38,19 +38,22 @@ LMAX = 262_144            # logits row width (the lvl-0 graph bound of the engin
 EPS = 1e-20               # hooks_idx EPS (compressor norm, k_norm)
 
 
-def ext():
+def ext(nrm=4):
     from torch.utils.cpp_extension import load
-    bd = os.environ.get("C1IDX_HOST_BUILD", os.path.join(HERE, "build_c1idx_host"))
+    suf = "" if int(nrm) == 4 else f"_n{int(nrm)}"
+    bd = os.environ.get("C1IDX_HOST_BUILD", os.path.join(HERE, "build_c1idx_host")) + suf
     os.makedirs(bd, exist_ok=True)
-    return load(name="c1idx_host_ext", sources=[os.path.join(HERE, "c1idx_host.cu")], build_directory=bd,
-                extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a"], verbose=False)
+    defs = [f"-DC1M_NRM={int(nrm)}"] + (["-DC1IDX_NO_V14"] if int(nrm) > 4 else [])
+    return load(name="c1idx_host_ext" + suf, sources=[os.path.join(HERE, "c1idx_host.cu")], build_directory=bd,
+                extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a"] + defs, verbose=False)
 
 
 class C1Idx:
-    def __init__(self, eng, log=print):
+    def __init__(self, eng, log=print, nrm=4):
         import geometry as G
         self.eng, self.G, self.log = eng, G, log
-        self.X = ext()
+        self.NRM = int(nrm)
+        self.X = ext(self.NRM)
         self.H = eng.hooks.idx
         assert self.H is not None, "c1idx: the engine's idx2f indexer hook is required (its weights / views / tables)"
         self.layers = [L for L in RATIO if L in eng.layers]
@@ -68,17 +71,18 @@ class C1Idx:
             sc[:, :40] = rd.get(pre + "scale").view(torch.uint8)
             for r, dev in enumerate(eng.devs):
                 self._w8[(r, L)] = (w8.to(dev), sc.to(dev))
+        M = self.NRM
         f32, bf, i32 = torch.float32, torch.bfloat16, torch.int32
         for r, dev in enumerate(eng.devs):
             z = lambda *sh, dt=f32: torch.zeros(*sh, dtype=dt, device=dev)  # noqa: E731
             self._bufs.append(dict(
-                ks=z(NRM, 1024), wbuf=z(NRM, 32, dt=bf), q=z(NRM, 4096, dt=bf), logits=z(NRM, LMAX), bmax=z(NRM, LMAX // 8),
-                cand=torch.full((NRM, 2048), -1, dtype=i32, device=dev), cand_n=z(NRM, dt=i32), cnt=z(8, dt=i32),
-                itick=z(132, dt=i32), selflag=z(132, dt=i32), rowsel=z(NRM, dt=i32), slow=z(1, dt=i32), aout=z(NRM, 5120, dt=bf),
+                ks=z(M, 1024), wbuf=z(M, 32, dt=bf), q=z(M, 4096, dt=bf), logits=z(M, LMAX), bmax=z(M, LMAX // 8),
+                cand=torch.full((M, 2048), -1, dtype=i32, device=dev), cand_n=z(M, dt=i32), cnt=z(8, dt=i32),
+                itick=z(132, dt=i32), selflag=z(132, dt=i32), rowsel=z(M, dt=i32), slow=z(1, dt=i32), aout=z(M, 5120, dt=bf),
                 dsc=z(self.X.ds_words(), dt=i32),   # v14 distributed selection scratch (histograms, lists; zero)
                 # Engram
-                kvl=z(NRM, 5, 5120, dt=bf), keepl=z(132 * NRM, dt=torch.uint8), kflag=z(132, dt=i32),
-                part=z(132 * NRM * 12, dt=torch.float64), x1=z(NRM, 4, 5120, dt=bf), zrow=z(NRM, 5120, dt=bf),
+                kvl=z(M, 5, 5120, dt=bf), keepl=z(132 * M, dt=torch.uint8), kflag=z(132, dt=i32),
+                part=z(132 * M * 12, dt=torch.float64), x1=z(M, 4, 5120, dt=bf), zrow=z(M, 5120, dt=bf),
                 ecnt=z(4, dt=i32), etick=z(132, dt=i32)))
         self.added = [sum(t.numel() * t.element_size() for k_, t in b.items()) + sum(
             w.numel() + s.numel() for (r_, L), (w, s) in self._w8.items() if r_ == r) for r, b in enumerate(self._bufs)]
@@ -109,9 +113,10 @@ class C1Idx:
             assert all(t.is_cuda and t.dtype == torch.uint8 and tuple(t.shape) == (48, 100, 32896) and t.stride(0) == pk[0].stride(0)
                        for t in pk), [tuple(t.shape) for t in pk]
             self._e0w.append(dict(pk=pk))
+            M = self.NRM
             z = lambda *sh, dt=f32: torch.zeros(*sh, dtype=dt, device=dev)  # noqa: E731
-            self._bufs[r].update(e0xl=z(2, NRM, 6144, dt=bf), e0keep=z(NRM, dt=u8), e0xcnt=z(1, dt=i32),
-                                 e0kv=z(2, NRM, 25600, dt=bf), e0kvcnt=z(2, dt=i32), e0tick=z(132, dt=i32))
+            self._bufs[r].update(e0xl=z(2, M, 6144, dt=bf), e0keep=z(M, dt=u8), e0xcnt=z(1, dt=i32),
+                                 e0kv=z(2, M, 25600, dt=bf), e0kvcnt=z(2, dt=i32), e0tick=z(132, dt=i32))
             self.added[r] += sum(self._bufs[r][k].numel() * self._bufs[r][k].element_size() for k in
                                  ("e0xl", "e0keep", "e0xcnt", "e0kv", "e0kvcnt", "e0tick"))
         self._e0 = {}
@@ -165,7 +170,7 @@ class C1Idx:
         ptrs += [P(Bs[s]["e0kv"][li]) for s in range(W_) for li in range(2)]
         ptrs += [P(Bs[s]["e0kvcnt"]) for s in range(W_)] + [P(Bs[r]["e0tick"])]
         assert eo.rows[0].is_contiguous() and eo.rows[0].shape[1:] == (24, 256)
-        e0b = self.X.pack_e0(ptrs, [so["R"] if so["R"] <= NRM else NRM, owner, Wr["pk"][0].stride(0)]).to(self.eng.devs[r])
+        e0b = self.X.pack_e0(ptrs, [so["R"] if so["R"] <= self.NRM else self.NRM, owner, Wr["pk"][0].stride(0)]).to(self.eng.devs[r])
         B = Bs[r]
         er = eg[r]
         egp = [0] * 14 + [er.q[0].data_ptr(), er.k[0].data_ptr(), B["part"].data_ptr(), B["x1"].data_ptr(),
@@ -252,9 +257,9 @@ class C1Idx:
                 P(m), P(B["itick"]), P(B["selflag"]), P(v["dbt"]) if fold else 0, P(d["preq_slot"]) if fold else 0,
                 P(self.tim_buf(owner, L)) if self.tim_on else 0, P(B["rowsel"]), P(B["dsc"]) if self.dthr > 0 else 0]
         ntc = (W["comp_w"].shape[0] // 16) if kind == 2 else 0
-        ints = [L, ratio, rpp, PB, LMAX, LMAX // 8, ti.stride(0), kind, NRM, ntc,
+        ints = [L, ratio, rpp, PB, LMAX, LMAX // 8, ti.stride(0), kind, self.NRM, ntc,
                 ring.stride(0) if ring is not None else 0, PB, 8 if os.environ.get("C1IDX_SEL2", "0") == "1" else 0,
-                v["dbt"].stride(0) if fold else 0, self.dthr, self.uni]
+                v["dbt"].stride(0) if fold else 0, 0 if self.NRM > 4 else self.dthr, 0 if self.NRM > 4 else self.uni]
         b = self.X.pack_ix(ptrs, ints, [EPS]).to(self.eng.devs[owner])
         self._ix[key] = b
         return b

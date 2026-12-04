@@ -51,7 +51,7 @@ def precapture(eng, owners=None, kinds=("LA",), log=print) -> dict:
         res["failed"].append((None, f"adapter: {type(e).__name__}: {e}"))
         log(f"c1m_precapture: no adapter ({type(e).__name__}: {e})")
         return res
-    R = int(getattr(sys.modules.get(type(cm).__module__), "NRM", 4))   # the C1 bucket (owner_of: R == NRM)
+    R = int(getattr(cm, "NRM", getattr(sys.modules.get(type(cm).__module__), "NRM", 4)))   # the C1 bucket (owner_of: R == NRM)
     if R not in eng.bk:
         res["skipped"].append((None, f"bucket {R} not created yet"))
         log(f"c1m_precapture: bucket {R} not created yet: nothing captured")

@@ -13,7 +13,7 @@
 
 namespace c1e0k {
 constexpr int NS = 8;                         // ring stages (e0_produce keeps the stage of chunk k in stg[k % 8]: NS <= 8)
-constexpr int STG = 17536;                    // stage stride: >= HALF + NRM x XST, a 128-B multiple
+constexpr int STG = (c1e0::STAGE_BYTES + 127) & ~127;   // stage stride: >= HALF + NRM x XST, a 128-B multiple
 static_assert(STG >= c1e0::STAGE_BYTES && STG % 128 == 0 && NS <= 8, "E0K ring");
 constexpr int NCW = c1e0::CTH / 32;           // 8 consumer warps (the ring's empty count)
 constexpr int THR = c1e0::CTH + 32;           // + the producer warp
