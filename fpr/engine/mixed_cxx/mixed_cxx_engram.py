@@ -272,6 +272,26 @@ def _prep_consistent(e, R, pr) -> str:
     return ""
 
 
+_EMB_TMP = {}
+
+
+def _shared_emb_tmp(E, r, R, emb, dev):
+    """Share one [max_rows, D] bf16 embedding scratch buffer per rank across all onebk A views (saves ~5.5 GB/GPU)."""
+    if os.environ.get("ENG_MIXED_CXX_EMB_SHARED", "1") == "0":
+        return None
+    t = _EMB_TMP.get(r)
+    if t is None:
+        g = getattr(E, "geom", None)
+        pf = int(getattr(g, "max_prefill_tokens_per_rank", 0) or 0)
+        rnd = max(1, int(E.cfg.mixed_round))
+        n = max(int(E.cfg.max_mixed_rows), (pf + int(E.cfg.buckets[-1])) if pf > 0 else 0)
+        n = -(-n // rnd) * rnd
+        t = _EMB_TMP[r] = torch.empty(n, emb.shape[1], dtype=emb.dtype, device=dev)
+    if R > t.shape[0] or t.dtype != emb.dtype or t.shape[1] != emb.shape[1] or t.device != dev:
+        return None
+    return t[:R]
+
+
 def build_embed(drv, r, s):
     E = drv.eng
     R, tok, res0, emb = s["R"], s["tok"], s["res0"], E.glob[r]["emb"]
@@ -281,7 +301,9 @@ def build_embed(drv, r, s):
     p = Embed()
     p.version, p.R, p.tok_dtype = VERSION, R, SCALAR[tok.dtype]
     p.main, p.tok = P(E.streams[r].cuda_stream), _p(tok)
-    tmp = s.get("_cxx_emb_tmp")
+    tmp = _shared_emb_tmp(E, r, R, emb, res0.device)
+    if tmp is None:
+        tmp = s.get("_cxx_emb_tmp")
     if tmp is None:
         tmp = s["_cxx_emb_tmp"] = torch.empty(R, emb.shape[1], dtype=emb.dtype, device=res0.device)
     p.emb_tab, p.emb_rows, p.emb_st0, p.emb_tmp = _p(emb), emb.shape[0], emb.stride(0), _p(tmp)

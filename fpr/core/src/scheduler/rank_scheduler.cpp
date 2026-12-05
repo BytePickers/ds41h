@@ -104,6 +104,14 @@ RankScheduler::RankScheduler(const Geometry& g_, const CostParams& cost_, const 
   if (dms && *dms) dyn_k_max_rank_seqs = std::max<int64_t>(1, std::atoll(dms));
   const char* ddw = std::getenv("FPR_DYN_K_DWELL");
   if (ddw && *ddw) dyn_k_dwell = std::max<int64_t>(0, std::atoll(ddw));
+  const char* pml = std::getenv("FPR_PREFILL_MIXED_CAP_LO");
+  if (pml && *pml) pf_mixed_cap_lo = std::max<int64_t>(0, std::atoll(pml));
+  const char* pmh = std::getenv("FPR_PREFILL_MIXED_CAP_HI");
+  if (pmh && *pmh) pf_mixed_cap_hi = std::max<int64_t>(0, std::atoll(pmh));
+  const char* pms = std::getenv("FPR_PREFILL_MIXED_HI_SEQS");
+  if (pms && *pms) pf_mixed_hi_seqs = std::max<int64_t>(1, std::atoll(pms));
+  const char* pmd = std::getenv("FPR_PREFILL_MIXED_DEC_STEPS");
+  if (pmd && *pmd) pf_mixed_dec_steps = std::max<int64_t>(0, std::atoll(pmd));
 }
 
 std::unique_ptr<IScheduler> make_scheduler(const Geometry& g, const CostParams& cost, const SchedConfig& cfg,
@@ -1023,17 +1031,27 @@ void RankScheduler::fill_prefill(StepPlan& plan, std::vector<RankLoad>& loads, d
   int64_t stop_rows = 0;
   int64_t target = cfg.mixed_target_tokens;
   int64_t lo_ = cfg.mixed_adapt_lo, hi_ = cfg.mixed_adapt_hi;
+  int64_t n_dec = 0;
+  for (auto& q : running_) n_dec += (q->phase == Phase::DECODE);
   if (hi_ > lo_ && lo_ > 0) {
-    int64_t n_dec = 0;
-    for (auto& q : running_) n_dec += q->phase == Phase::DECODE;
     lam = std::min(1.0, std::max(cfg.mixed_adapt_min, (double)(n_dec - lo_) / (double)(hi_ - lo_)));
   }
   double lm = lam;
-  bool any_dec = false;
-  for (auto& q : running_) if (q->phase == Phase::DECODE) { any_dec = true; break; }
+  bool any_dec = n_dec > 0;
+  int64_t eff_cap = g.max_prefill_tokens_per_rank;
+  if (any_dec) {
+    if (n_dec >= pf_mixed_hi_seqs && pf_mixed_cap_hi > 0) {
+      eff_cap = std::min(eff_cap, pf_mixed_cap_hi);
+    } else if (pf_mixed_cap_lo > 0) {
+      eff_cap = std::min(eff_cap, pf_mixed_cap_lo);
+    }
+  }
+  int64_t eff_target = (eff_cap < g.max_prefill_tokens_per_rank && target > 0)
+                           ? std::min(target, (int64_t)Rn * eff_cap)
+                           : target;
   double limit = 0.0;
-  if (target > 0 && base > 0.0 && any_dec) {
-    int64_t cap_ = g.max_prefill_tokens_per_rank;
+  if (eff_target > 0 && base > 0.0 && any_dec) {
+    int64_t cap_ = eff_cap;
     int64_t pending = 0;
     if (cfg.mixed_target_total) {
       for (auto& v : pend) for (SReq* q : v) pending += q->prefill_left();
@@ -1064,13 +1082,16 @@ void RankScheduler::fill_prefill(StepPlan& plan, std::vector<RankLoad>& loads, d
     }
     if (cfg.cp_force_decode_steps >= 0)
       for (auto& v : pend) for (SReq* q : v) if (!big && cp_forced_(*q)) big = true;
-    if ((double)pending < lm * (double)target && !starving && !draining && !full && !big) return;
+    if ((double)pending < lm * (double)eff_target && !starving && !draining && !full && !big) return;
     int64_t floor0 = (int64_t)std::nearbyint(lm * (double)cfg.mixed_min_decode_steps);
-    int64_t floor_ = big ? std::min(floor0, cfg.cp_force_decode_steps) : floor0;
+    int64_t force_dec = cfg.cp_force_decode_steps;
+    if (n_dec >= pf_mixed_hi_seqs && pf_mixed_dec_steps > 0)
+      force_dec = std::max(force_dec, pf_mixed_dec_steps);
+    int64_t floor_ = big ? std::min(floor0, force_dec) : floor0;
     if (cfg.mixed_target_fill && dec_since_mixed < floor_ && !draining) return;
     banked = false;
     has_stop = !cfg.mixed_target_fill;
-    stop_rows = target;
+    stop_rows = eff_target;
     limit = base + cfg.max_mixed_step_us;
   } else if (banked) {
     double budget;
@@ -1095,7 +1116,10 @@ void RankScheduler::fill_prefill(StepPlan& plan, std::vector<RankLoad>& loads, d
     return nullptr;
   };
   std::vector<char> done(Rn, 0);
-  int64_t cap = g.max_prefill_tokens_per_rank;
+  int64_t cap = eff_cap;
+  if (cap < g.max_prefill_tokens_per_rank) {
+    stat(n_dec >= pf_mixed_hi_seqs ? "pf_mixed_cap_hi" : "pf_mixed_cap_lo") += 1;
+  }
   std::vector<int64_t> rank_pf(Rn, 0);
   int64_t tail_cap = g.max_tail_rows_per_rank;
   std::vector<int64_t> rank_tail(Rn);

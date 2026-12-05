@@ -3,6 +3,7 @@
 // C ABI tables (fpr_cabi.h). Stage 1d moves the layer loop onto 4 threads (fpr_driver_run, mixed_plan.h).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
@@ -60,6 +61,10 @@ const bool g_stamp = [] {
 const bool g_gprof = [] {
   const char* e = std::getenv("ENG_MIXED_CXX_GPROF");
   return e != nullptr && e[0] == '1';
+}();
+const bool g_tgraph = [] {
+  const char* e = std::getenv("ENG_MIXED_CXX_TGRAPH");
+  return e == nullptr || e[0] != '0';
 }();
 struct alignas(64) Stamp {
   int64_t issue_ns = 0, wait_ns = 0, lag_ns = 0, max_issue_ns = 0, max_wait_ns = 0, max_lag_ns = 0, spans = 0;
@@ -448,6 +453,8 @@ int final_(int r, int64_t h) {
 
 // ---- stage 1d: spans on per-rank threads (pieces.h FprProgEntry)
 int fpr_pieces_moe_init_thread(int rank) __attribute__((weak));   // per-(thread, stream) cuBLAS handles first
+bool fpr_pieces_attn_pfa8_on() __attribute__((weak));
+void fpr_pieces_attn_snapshot_plans(int rank, std::vector<at::Tensor>& keep) __attribute__((weak));
 std::vector<FprPieceFn> g_owner_fn;       // kind FPR_K_OWNER0 + i
 std::vector<std::string> g_owner_name;
 std::mutex g_owner_mu;
@@ -545,12 +552,169 @@ int run_program(int r, const FprProgEntry* p, int64_t n, int64_t* at) {
   return FPR_OK;
 }
 
+// ---- Pillar #2a: Native C++ piecewise CUDA-graph capture/replay of T spans (L=21..39 + final)
+// Graphs every contiguous non-idx segment on each rank's main+side streams (5 graph launches + 4 eager idx
+// launches instead of ~700 kernel launches), reusing one persistent graph MemPool per rank.
+struct TGraphPlan {
+  struct Seg {
+    bool is_graph = false;
+    int64_t lo = 0, hi = 0;
+    std::unique_ptr<at::cuda::CUDAGraph> g[W];
+  };
+  int state = 0;  // 0=warmup, 1=ready-to-capture, 2=captured, -1=failed(eager)
+  std::vector<Seg> segs;
+  std::vector<at::Tensor> keep[W];
+};
+std::unordered_map<std::string, std::unique_ptr<TGraphPlan>> g_tgraphs;
+at::cuda::MempoolId_t g_tgraph_pool[W] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+constexpr size_t kMaxTGraphs = 16;
+
+// 0=disallow, 1=graphable, 2=eager idx boundary
+int tgraph_entry_class(const FprProgEntry& e) {
+  switch (e.kind) {
+    case FPR_K_BD:
+    case FPR_K_FINAL:
+    case FPR_K_JOIN:
+      return 1;
+    case FPR_K_ROUTER:
+    case FPR_K_AG:
+    case FPR_K_RS:
+      return e.arg == 0 ? 1 : 0;  // ce==0, rsf==0 only (fork T span)
+    case FPR_K_AGCE_JOIN:
+      return 1;  // no-op when ce==0 (pre-joined before capture/replay)
+    case FPR_K_WAITEV:
+      return 0;
+    default: {
+      const int i = e.kind - FPR_K_OWNER0;
+      if (i < 0 || i >= (int)g_owner_name.size()) return 0;
+      const std::string& nm = g_owner_name[i];
+      if (nm == "attn_a" || nm == "attn_b" || nm == "moe") return 1;
+      if (nm == "idx") return 2;
+      return 0;
+    }
+  }
+}
+
+bool tgraph_eligible(const FprProgEntry* const* progs, const int64_t* n, std::vector<int64_t>* idx_pos,
+                     std::string* key_out) {
+  if (!g_tgraph || g_gprof) return false;
+  if (n[0] < 32) return false;
+  for (int r = 0; r < W; ++r) {
+    if (n[r] != n[0]) return false;
+    if (g_sp[r].moe_variant != FPR_MOE_FORK_V4 && g_sp[r].moe_variant != FPR_MOE_FORK_RAW) return false;
+  }
+  idx_pos->clear();
+  bool has_final = false;
+  for (int64_t i = 0; i < n[0]; ++i) {
+    const int c0 = tgraph_entry_class(progs[0][i]);
+    if (c0 == 0) return false;
+    if (progs[0][i].kind == FPR_K_FINAL) has_final = true;
+    for (int r = 1; r < W; ++r) {
+      if (tgraph_entry_class(progs[r][i]) != c0) return false;
+    }
+    if (c0 == 2) idx_pos->push_back(i);
+  }
+  if (!has_final) return false;
+  // Exact byte key over all 4 programs + step params + pfa8 flag
+  const size_t pbytes = (size_t)n[0] * sizeof(FprProgEntry);
+  key_out->clear();
+  key_out->reserve(W * pbytes + 64);
+  for (int r = 0; r < W; ++r) key_out->append(reinterpret_cast<const char*>(progs[r]), pbytes);
+  for (int r = 0; r < W; ++r) {
+    int32_t meta[2] = {g_sp[r].chain_input, g_sp[r].moe_variant};
+    key_out->append(reinterpret_cast<const char*>(meta), sizeof(meta));
+  }
+  const uint8_t p8 = (fpr_pieces_attn_pfa8_on && fpr_pieces_attn_pfa8_on()) ? 1 : 0;
+  key_out->push_back((char)p8);
+  return true;
+}
+
+int capture_tgraph_rank(int r, TGraphPlan* plan, const FprProgEntry* p) {
+  const int dev = g_rank[r].dev;
+  const c10::cuda::CUDAGuard dg((c10::DeviceIndex)dev);
+  const c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(g_rank[r].main, (c10::DeviceIndex)dev));
+  if (g_tgraph_pool[r].first == 0 && g_tgraph_pool[r].second == 0) {
+    g_tgraph_pool[r] = at::cuda::graph_pool_handle();
+  }
+  if (int rc = agce_join_c(r, g_rank[r].main)) return rc;
+  if (int rc = fpr_drv_join(r, g_rank[r].main)) return rc;
+  for (auto& seg : plan->segs) {
+    if (!seg.is_graph) continue;
+    seg.g[r] = std::make_unique<at::cuda::CUDAGraph>();
+    bool capturing = false;
+    try {
+      seg.g[r]->capture_begin(g_tgraph_pool[r], cudaStreamCaptureModeThreadLocal);
+      capturing = true;
+      for (int64_t i = seg.lo; i < seg.hi; ++i) {
+        int rc = run_entry(r, p[i]);
+        if (rc != FPR_OK) {
+          seg.g[r]->capture_end();
+          capturing = false;
+          return rc;
+        }
+      }
+      if (int rc = fpr_drv_join(r, g_rank[r].main)) {
+        seg.g[r]->capture_end();
+        capturing = false;
+        return rc;
+      }
+      seg.g[r]->capture_end();
+      capturing = false;
+    } catch (const std::exception& ex) {
+      if (capturing) {
+        try { seg.g[r]->capture_end(); } catch (...) {}
+      }
+      g_rank[r].err = std::string("tgraph capture: ") + ex.what();
+      return FPR_E_EXCEPTION;
+    }
+  }
+  if (fpr_pieces_attn_snapshot_plans) fpr_pieces_attn_snapshot_plans(r, plan->keep[r]);
+  return FPR_OK;
+}
+
+int replay_tgraph_rank(int r, const TGraphPlan* plan, const FprProgEntry* p, int64_t* at) {
+  const int dev = g_rank[r].dev;
+  const c10::cuda::CUDAGuard dg((c10::DeviceIndex)dev);
+  const c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(g_rank[r].main, (c10::DeviceIndex)dev));
+  if (int rc = agce_join_c(r, g_rank[r].main)) return rc;
+  if (int rc = fpr_drv_join(r, g_rank[r].main)) return rc;
+  for (const auto& seg : plan->segs) {
+    if (seg.is_graph) {
+      try {
+        seg.g[r]->replay();
+      } catch (const std::exception& ex) {
+        *at = seg.lo;
+        g_rank[r].err = std::string("tgraph replay: ") + ex.what();
+        return FPR_E_EXCEPTION;
+      }
+    } else {
+      for (int64_t i = seg.lo; i < seg.hi; ++i) {
+        int rc;
+        try {
+          rc = run_entry(r, p[i]);
+        } catch (const std::exception& ex) {
+          g_rank[r].err = std::string("tgraph idx layer ") + std::to_string(p[i].layer) + ": " + ex.what();
+          rc = FPR_E_EXCEPTION;
+        }
+        if (rc != FPR_OK) {
+          *at = i;
+          return rc;
+        }
+      }
+    }
+  }
+  return FPR_OK;
+}
+
 struct Pool {
   std::thread th[W];
   std::mutex mu;
   std::condition_variable go, done;
   uint64_t gen = 0;
   int left = 0;
+  int mode = 0;           // 0=eager run_program, 1=capture single rank, 2=replay tgraph
+  int cap_rank = -1;
+  TGraphPlan* tplan = nullptr;
   const FprProgEntry* prog[W] = {};
   int64_t n[W] = {};
   int rc[W] = {};
@@ -572,7 +736,8 @@ struct Pool {
           }
           int rc_ = FPR_OK;
           int64_t at_ = -1;
-          if (n[r] > 0) {
+          const bool active = (mode == 1) ? (r == cap_rank) : (n[r] > 0);
+          if (active) {
             if (cudaSetDevice(g_rank[r].dev) != cudaSuccess) rc_ = FPR_E_CUDA;
             else if (!inited) {                // once per driver thread, after the device bind: owners' thread init
               inited = true;
@@ -581,8 +746,14 @@ struct Pool {
             if (rc_ == FPR_OK) {
               const int64_t ts = g_stamp ? now_ns() : 0;
               t_wait_ns = 0;
-              rc_ = run_program(r, prog[r], n[r], &at_);
-              if (g_stamp) {
+              if (mode == 1) {
+                rc_ = capture_tgraph_rank(r, tplan, prog[r]);
+              } else if (mode == 2) {
+                rc_ = replay_tgraph_rank(r, tplan, prog[r], &at_);
+              } else {
+                rc_ = run_program(r, prog[r], n[r], &at_);
+              }
+              if (g_stamp && mode != 1) {
                 const int64_t te = now_ns();
                 stamp_add(r, te - ts - t_wait_ns, t_wait_ns, ts - t0_ns);
               }
@@ -615,9 +786,88 @@ static int span_pool(const FprProgEntry* const* progs, const int64_t* n, int* rc
     if (g_rank[r].main == nullptr) return FPR_E_INIT;   // set_streams first
   }
   for (int r = 0; r < W; ++r) g_rank[r].err.clear();
+
+  // Pillar #2a: Native C++ piecewise CUDA-graph capture/replay of T spans
+  TGraphPlan* use_tplan = nullptr;
+  std::vector<int64_t> idx_pos;
+  std::string tg_key;
+  if (tgraph_eligible(progs, n, &idx_pos, &tg_key)) {
+    auto it = g_tgraphs.find(tg_key);
+    if (it == g_tgraphs.end() && g_tgraphs.size() < kMaxTGraphs) {
+      auto p = std::make_unique<TGraphPlan>();
+      p->state = 1;  // Call 1 runs eager warmup; Call 2 captures & replays
+      g_tgraphs.emplace(std::move(tg_key), std::move(p));
+    } else if (it != g_tgraphs.end()) {
+      TGraphPlan* tp = it->second.get();
+      if (tp->state == 1) {
+        // Build alternating [graph, idx, graph, ...] segments
+        tp->segs.clear();
+        int64_t cur = 0;
+        for (int64_t ip : idx_pos) {
+          if (ip > cur) {
+            TGraphPlan::Seg s;
+            s.is_graph = true; s.lo = cur; s.hi = ip;
+            tp->segs.push_back(std::move(s));
+          }
+          {
+            TGraphPlan::Seg s;
+            s.is_graph = false; s.lo = ip; s.hi = ip + 1;
+            tp->segs.push_back(std::move(s));
+          }
+          cur = ip + 1;
+        }
+        if (cur < n[0]) {
+          TGraphPlan::Seg s;
+          s.is_graph = true; s.lo = cur; s.hi = n[0];
+          tp->segs.push_back(std::move(s));
+        }
+        // Sync all 4 streams once before capture so GPUs are 100% idle during capture
+        bool sync_ok = true;
+        for (int r = 0; r < W; ++r) {
+          if (cudaSetDevice(g_rank[r].dev) != cudaSuccess || cudaStreamSynchronize(g_rank[r].main) != cudaSuccess) {
+            sync_ok = false;
+            break;
+          }
+        }
+        bool cap_ok = sync_ok;
+        if (cap_ok) {
+          for (int r = 0; r < W && cap_ok; ++r) {
+            std::unique_lock<std::mutex> lk(g_pool.mu);
+            g_pool.start();
+            g_pool.mode = 1;
+            g_pool.cap_rank = r;
+            g_pool.tplan = tp;
+            for (int q = 0; q < W; ++q) { g_pool.prog[q] = progs[q]; g_pool.n[q] = n[q]; }
+            g_pool.left = W;
+            ++g_pool.gen;
+            g_pool.go.notify_all();
+            g_pool.done.wait(lk, [] { return g_pool.left == 0; });
+            if (g_pool.rc[r] != FPR_OK) cap_ok = false;
+          }
+        }
+        if (cap_ok) {
+          tp->state = 2;
+          use_tplan = tp;
+          std::fprintf(stderr, "driver: T-span CUDA graph captured (%zu graph segs, %zu idx segs, n=%lld, cache=%zu)\n",
+                       tp->segs.size() - idx_pos.size(), idx_pos.size(), (long long)n[0], g_tgraphs.size());
+        } else {
+          tp->state = -1;
+          std::fprintf(stderr, "driver: T-span CUDA graph capture failed (%s/%s/%s/%s), falling back to eager\n",
+                       g_rank[0].err.c_str(), g_rank[1].err.c_str(), g_rank[2].err.c_str(), g_rank[3].err.c_str());
+          for (int r = 0; r < W; ++r) g_rank[r].err.clear();
+        }
+      } else if (tp->state == 2) {
+        use_tplan = tp;
+      }
+    }
+  }
+
   {
     std::unique_lock<std::mutex> lk(g_pool.mu);
     g_pool.start();
+    g_pool.mode = use_tplan ? 2 : 0;
+    g_pool.cap_rank = -1;
+    g_pool.tplan = use_tplan;
     for (int r = 0; r < W; ++r) {
       g_pool.prog[r] = progs[r];
       g_pool.n[r] = n[r];

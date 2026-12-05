@@ -305,8 +305,8 @@ def _setup_pfa8(drv) -> None:
                     n_reg += 1
         if n_reg == 0:
             return
-        # Pre-warm DeepGEMM kernels across every 64-row M step on all devices (block_m in {64,128} so every integer M hits a pre-loaded CUfunction)
-        ms_gemm = list(range(min_m, max_rows + 1, 64))
+        # Pre-warm DeepGEMM kernels across 128 (T span) + every 64-row M step on all devices
+        ms_gemm = [128] + list(range(min_m, max_rows + 1, 64))
         if max_rows not in ms_gemm:
             ms_gemm.append(max_rows)
         ms_woa = ms_gemm if woa_all else woa_fixed

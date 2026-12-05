@@ -47,8 +47,8 @@ def sync_sources() -> Path:
     for p in (src / "moe_route.cu", src / "moe_prefill.cu", src / "host.cuh", src / "common.cuh", HERE / "pm_rs.cu",
               HERE / "moe_route_ws.cu", HERE / "moe_prefill_ws.cu", HERE / "pm_rs_cabi.cu", HERE / "pm_rs_cabi.h"):
         h.update(p.read_bytes())
-    for p in (HERE / "pm_rs_lt.cpp", CABI_DIR / "fpr_lt.h"):   # fpr_lt's host TU + header when present: a
-        if p.exists():                                           # change to either must change the stamp (no stale .so passes)
+    for p in (HERE / "pm_rs_lt.cpp", CABI_DIR / "fpr_lt.h", CABI_DIR / "dg_fast.h"):   # fpr_lt + dg_fast headers: a
+        if p.exists():                                           # change to any must change the stamp (no stale .so passes)
             h.update(p.read_bytes())
     txt = f'#pragma once\n#define AGRS_PMWS_SRC_MD5 "{h.hexdigest()}"\n'
     f = src / "agrs_pmws_md5.h"

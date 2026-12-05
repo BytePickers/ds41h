@@ -31,6 +31,7 @@
 
 #include "pieces_attn.h"   // (first: pieces.h's FprStepParams, which driver_api.h uses)
 #include "driver_api.h"
+#include "dg_fast.h"
 #include "../../kernels/p1/p1_cabi.h"
 
 namespace {
@@ -339,6 +340,21 @@ int pa_act8_mm(int rank, int dev, cudaStream_t stream, const void* x_ptr, int64_
   aq.scales = rk.xs_ptr;
   int rc = thr_rc(F_actq(&aq), "pfa8 act_quant_128");
   if (rc != FPR_OK) return rc;
+  if (fpr_dg_fast::enabled()) {
+    const fpr_dg_fast::ShapeKey sk{fpr_dg_fast::kGemm, m, y_n, kp, y_ld, ma};
+    auto& reg = fpr_dg_fast::reg();
+    const fpr_dg_fast::Template* tpl = reg.find_waitfree(sk);
+    if (!tpl) {
+      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+        std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+        tpl = reg.build_under_dg_lock(sk, w, ws, g_pfa8_dg_gemm, g_pfa8_dg_einsum, g_pfa8_dg_get_sms, g_pfa8_dg_set_sms);
+      }
+    }
+    if (reg.try_launch(tpl, dev, stream, rk.xq_ptr, rk.xs_ptr, w.data_ptr(), ws.data_ptr(), y_ptr)) {
+      return FPR_OK;
+    }
+  }
   const auto f8 = at::TensorOptions().dtype(at::kFloat8_e4m3fn).device(at::Device(at::kCUDA, dev));
   const auto f32 = at::TensorOptions().dtype(at::kFloat).device(at::Device(at::kCUDA, dev));
   at::Tensor xq = blob(rk.xq_ptr, {m, kp}, f8);
@@ -387,6 +403,21 @@ int pa_act8_woa(int rank, int dev, cudaStream_t stream, const void* o_ptr, const
   rq.scales = rk.osc_ptr;
   int rc = thr_rc(F_ropeq(&rq), "pfa8 ropeq64");
   if (rc != FPR_OK) return rc;
+  if (fpr_dg_fast::enabled()) {
+    const fpr_dg_fast::ShapeKey sk{fpr_dg_fast::kEinsum, m, 1024, 4096, z_ld, ta};
+    auto& reg = fpr_dg_fast::reg();
+    const fpr_dg_fast::Template* tpl = reg.find_waitfree(sk);
+    if (!tpl) {
+      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+        std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+        tpl = reg.build_under_dg_lock(sk, w, ws, g_pfa8_dg_gemm, g_pfa8_dg_einsum, g_pfa8_dg_get_sms, g_pfa8_dg_set_sms);
+      }
+    }
+    if (reg.try_launch(tpl, dev, stream, rk.oq_ptr, rk.osc_ptr, w.data_ptr(), ws.data_ptr(), z_ptr)) {
+      return FPR_OK;
+    }
+  }
   const auto f8 = at::TensorOptions().dtype(at::kFloat8_e4m3fn).device(at::Device(at::kCUDA, dev));
   const auto f32 = at::TensorOptions().dtype(at::kFloat).device(at::Device(at::kCUDA, dev));
   const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::Device(at::kCUDA, dev));
@@ -1943,6 +1974,19 @@ std::vector<int64_t> attn_pfa8_stats() {
           (int64_t)g_pfa8_hits[3].load(std::memory_order_relaxed)};
 }
 }  // namespace
+
+// Hooks exposed to driver.cpp for native C++ T-span CUDA graph capture (Pillar #2a)
+bool fpr_pieces_attn_pfa8_on() { return g_pfa8_on; }
+void fpr_pieces_attn_snapshot_plans(int rank, std::vector<at::Tensor>& keep) {
+  if (rank < 0 || rank >= AW_) return;
+  const std::lock_guard<std::mutex> lk(g_ar_mu[rank]);
+  for (int i = 0; i < kMaxPlans; ++i) {
+    if (g_ar[rank].have[i]) {
+      if (g_ar[rank].tsm[i].defined()) keep.push_back(g_ar[rank].tsm[i]);
+      if (g_ar[rank].ns[i].defined()) keep.push_back(g_ar[rank].ns[i]);
+    }
+  }
+}
 
 void fpr_pieces_attn_register(pybind11::module_& m) {
   fpr_drv_register_piece("attn_a", &attn_a_c);   // stage 1d spans (handle_attn_a / handle_attn_b in mixed_cxx_attn.py)

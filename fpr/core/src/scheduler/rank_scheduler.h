@@ -147,6 +147,10 @@ class RankScheduler : public IScheduler {
   bool dyn_k_wide_ = true;
   int64_t dyn_k_dwell_left_ = 0;
   int64_t dyn_k_narrow_streak_ = 0;
+  int64_t pf_mixed_cap_lo = 0;
+  int64_t pf_mixed_cap_hi = 0;
+  int64_t pf_mixed_hi_seqs = 16;
+  int64_t pf_mixed_dec_steps = 0;
 
   // helpers the replay uses too
   void pf_add(SReq* q);
