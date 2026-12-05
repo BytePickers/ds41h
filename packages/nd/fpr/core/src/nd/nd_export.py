@@ -1027,8 +1027,8 @@ class Exporter:
                  split_hsd=bool(getattr(eng.cfg, "split_hsd", False)), dbg_sync=bool(getattr(EM, "DBG_SYNC", False)),
                  # (v3.33, slice 2) the async long variant natively (needs FPR's d13 step 1: Python captures (Rk, "LA"))
                  long_async=os.environ.get("ND_LONG", "0") == "1",
-                 # (v3.34, = D13._long_level) a C1 lane HSD (FPR_C1_KMAX > 3) or variable verify rows: long steps stay sync
-                 long_c1_lane=bool(getattr(d13, "lane", None) is not None or getattr(d13, "vrows", None) is not None))
+                 # (v3.34, = D13._long_level) variable verify rows: long steps stay sync (C1/dyn-k lane runs ND_LONG natively)
+                 long_c1_lane=bool(getattr(d13, "vrows", None) is not None))
         mr_ = int(getattr(eng.cfg, "mixed_round", 64))
         rA_ = max(mr_, -(-int(getattr(eng.cfg, "max_mixed_rows", 0)) // mr_) * mr_)
         c["mixed_max_rows"] = max(rA_, int(getattr(eng, "max_tail_rows", 0) or 0))

@@ -199,12 +199,13 @@ int long_level_of(const std::vector<StepBatch>& b, const std::vector<CompactTabl
     const size_t S = std::min(b[r].seqs.size(), ct[r].start.size());
     for (size_t i = 0; i < S; ++i) {
       const int64_t st = ct[r].start[i];
+      const int64_t step_k1 = b[r].seqs[i].n_rows > 0 ? b[r].seqs[i].n_rows : c.k1;
       if (st >= 0) {
-        hi = std::max(hi, st + c.k1);
-        lo = std::max(lo, st + c.k1);
+        hi = std::max(hi, st + step_k1);
+        lo = std::max(lo, st + step_k1);
       } else {
-        hi = std::max(hi, b[r].seqs[i].known + 2 * c.k1);
-        lo = std::max(lo, b[r].seqs[i].known + c.k1);
+        hi = std::max(hi, b[r].seqs[i].known + 2 * step_k1);
+        lo = std::max(lo, b[r].seqs[i].known + step_k1);
       }
     }
   }

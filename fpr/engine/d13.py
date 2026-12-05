@@ -315,10 +315,11 @@ class D13:
         for sb, ct in zip(batches, cts):
             S = len(sb.seqs)
             for se, st_ in zip(sb.seqs, ct.start[:S].tolist()):
+                step_k1 = se.n_rows if se.n_rows > 0 else K1
                 if st_ >= 0:
-                    hi, lo = max(hi, st_ + K1), max(lo, st_ + K1)
+                    hi, lo = max(hi, st_ + step_k1), max(lo, st_ + step_k1)
                 else:
-                    hi, lo = max(hi, se.known + 2 * K1), max(lo, se.known + K1)
+                    hi, lo = max(hi, se.known + 2 * step_k1), max(lo, se.known + step_k1)
 
         def lv(m):
             return 0 if m <= E.GRAPH_MAX_CTX else next((i for i, c in enumerate(E.LONG_LEVEL_CTX) if m <= c), -1)
@@ -330,7 +331,7 @@ class D13:
               and (sum(sb.n_rows for sb in batches) > 64 or E.LONG_ANY_ROWS))
         if not ok:
             return 0, LONG_WHY
-        if getattr(self, "lane", None) is not None or getattr(self, "vrows", None) is not None:
+        if getattr(self, "vrows", None) is not None:
             return 0, LONG_WHY + " (C1 lane / variable rows: sync)"
         return lvl, ""
 
