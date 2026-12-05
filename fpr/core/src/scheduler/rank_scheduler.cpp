@@ -1576,8 +1576,8 @@ void RankScheduler::dyn_k_select(StepPlan& plan) {
     const double e_wide = (1.0 - std::pow(p, (double)(k_wide + 1))) / (1.0 - p);
     const double gain = e_wide / e_base;
     // Measured step cost ratio k=7 vs k=3 (R11 calibrated):
-    // C1 ~1.34 (8.25ms/6.15ms on diverse tokens), C2-64 ~1.24, C65-160 ~1.40, C161-256 ~1.48.
-    const double cost_ratio = (S_tot == 1) ? 1.32 : (S_tot <= 64 ? 1.24 : (S_tot <= 160 ? 1.40 : 1.48));
+    // C1 1.24 (keeps brrr p>=0.75 100% at k=7 while dropping prose p<=0.60 cleanly to k=3), C2-64 1.24, C65-160 1.40, C161-256 1.48.
+    const double cost_ratio = (S_tot == 1) ? 1.24 : (S_tot <= 64 ? 1.24 : (S_tot <= 160 ? 1.40 : 1.48));
     const double drop_hyst = (S_tot == 1) ? 0.96 : 0.97;
     const double rise_hyst = 1.03;
     if (dyn_k_dwell_left_ > 0) {
