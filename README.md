@@ -1,80 +1,123 @@
-# ds41h native (4x H200), release R8F
+# ds41h native (4x H200), release R12
 
-![ds41h native R8F vs stock vLLM on 4x H200](https://github.com/Sequester-AG/ds41h/releases/download/R8F/ds41h-r8f-h200.png)
+![ds41h native R12 vs stock vLLM 0.32.0 on 4x H200](https://github.com/Sequester-AG/ds41h/releases/download/R12/ds41h-r12-h200.png)
 
 Native C/C++ serving of [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) on one
-node with **4x H200** (141 GB each, x86_64, `sm_90a`). Replaces `R6`, `R2`/`R3`, and the vLLM-based stack at tag `FPRv1`.
+node with **4x H200** (141 GB each, x86_64, `sm_90a`). Replaces `R8F`, `R6`, `R2`/`R3`, and the vLLM-based stack at tag
+`FPRv1`.
 
 - **Engine.** Each sequence lives on one GPU. Routed experts are sharded across all four GPUs and long prompts prefill
   across all four via context parallelism. Engram n-gram tables (~190 GiB) live in host RAM.
-- **Native loop & C++ frontend.** Scheduler, KV manager, block tables, step builders, CUDA-graph decode driver, and
-  multi-reactor HTTP/TLS API server (keys, chat templates, tool-call parsers; see
-  [frontend_cxx/DEVIATIONS.md](frontend_cxx/DEVIATIONS.md)) all run in C++.
-- **Hopper `sm_90a` kernels.** Persistent C1 decoder, sparse-attention indexer, W4A8 routed-expert GEMM1+GEMM2 sustaining
-  **3.80 TB/s HBM3e (~90% of real H200 memory bandwidth)**, TMA direct-reduce prefill MoE, FP8 DeepGEMM dense
-  projections, and `STACK: 0` NVLink all-gather / reduce-scatter collectives.
+- **Native loop & C++ frontend.** Scheduler, KV manager, block tables, step builders, CUDA-graph decode driver, C++
+  piecewise `T`-span CUDA-graph executor, and multi-reactor HTTP/TLS API server (keys, chat templates, tool-call
+  parsers; see [frontend_cxx/DEVIATIONS.md](frontend_cxx/DEVIATIONS.md)) all run in C++.
+- **Hopper `sm_90a` kernels.** Dual adaptive-`k` (`k ∈ {3, 7}`) persistent C1 megakernels, sparse-attention indexer,
+  W4A8 routed-expert GEMM1+GEMM2 sustaining **3.80 TB/s HBM3e (~90% of real H200 memory bandwidth)**, TMA direct-reduce
+  prefill MoE (`0x95`), wait-free 128-SM FP8 DeepGEMM dense projections (`dg_fast`), and `STACK: 0` NVLink collectives.
 - **Precision.** Checkpoint native formats (MXFP4 experts, FP8 dense weights) with dynamic per-block FP8 activations
-  (UE8M0 `1x128`) on prefill and high-concurrency decode projections, and BF16 where faster at low/mid batch sizes.
+  (UE8M0 `1x128`) on prefill and high-concurrency decode projections, and BF16 where faster at low/mid batch sizes —
+  100% lossless bit-exact kernels.
 
 vLLM 0.32.0 launches the engine process; Python remains for start-up, weight loading, and multimodal steps.
 
-## What's new in R8F (since R6)
+## What's new in R12 (since R8F & R2)
 
-- **Physical H200 HBM3e ceiling on W4A8 MoE `G1+G2` (`moe_x2.cu`).** Adds `X2_G2_FIXED` FP8 GEMM2, `PTH128` register
-  rebalancing (`384×160 + 128×32 = 65,536` exact fit in `k_mx<1>` cutting producer stack `128 → 72 B`; `512×112 + 128×32`
-  in `k_mx<2>`), `X2_EARLY_ARR`, `X2_G2_NOINL_HI`, and `X2_GQ8_FAST`. Sustains **3.80 TB/s** across `1.858 GB/layer`
-  with **0 spills** across all 96 `QGMMA` loops (`max_abs_diff = 0.0`).
-- **Bit-exact `STACK: 0` Hopper PTX-guided NVLink collectives (`comm_c1.cu`).** Scalar `peer_mux4`, `__launch_bounds__(512, 2)`,
-  vectorized `__ldg(int2*)` `slotmap` loads, 3-peer parallel `k_rs_cpushl_push` (`-5.1%` @ C128, `-4.8%` @ C256),
-  epoch-free `k_ag_push_noep`, fused `k_rtop_agw` + `k_frow_rsl` RS+mHC, and 3-way unrolled `k_embed_hc4` (`-13.3%`).
-  Eliminates all local-memory stack frames across all 5 hot comm kernels (`0` diff bytes across 4× H200).
-- **C128 & C256 decode at the 600 W TDP ceiling.** Reaches **16.6–17.1K tok/s** (`27.95–28.30 ms/step`) at C128
-  (**+16–19% vs R2**) and **23.1–23.6K tok/s** (`41.04–41.31 ms/step`, **100.6 mJ/tok**) at C256 (**+19–21% vs R2**),
-  while cutting C64 to **22.76 ms/step** (**+12–16% vs R2**).
-- **Fast boot & Pure C99 + Hopper `sm_90a` PTX reference bench.** 4-GPU parallel `mixed_cxx_ltwarm`, direct `.so`
-  preloader (`FPR_FAST_SO_LOAD`), and standalone Pure C99 (`libcuda.so`) + hand-written `sm_90a` PTX benchmark in
-  [`bench/c_ptx_r8e/`](bench/c_ptx_r8e/).
-- **Inherits R6 prefill & production stack.** All-40-layer C++ FP8 dense prefill, 24K TMA direct-reduce W4A8 prefill MoE
-  (`0x95`), fast host `TableBuilder::build`, and multi-reactor C++ HTTP/TLS frontend (`69–97K tok/s` prefill, `3.17 s`
-  TTFT @ 290K).
+- **Full adaptive Dynamic-`k` (`k ∈ {3, 7}`) across C1–C256.** Dual 40-layer QGMMA C1 megakernels (`c1mega_s8mc_fp8sh`
+  at `k=3` and `c1mega_s8mc_k7` at `k=7`) plus calibrated C++ dynamic-`k` scheduling across all 256 seats drive C1 to
+  **727–805 tok/s** (`900` tok/s peak, `7.8 ms/step`, **1.4x vs vLLM 0.32.0**, **+17–29% vs R2**), C64 to
+  **13,454–13,601 tok/s** (**+48–51% vs R2**), C128 to **19,229–19,278 tok/s** (**+34–35% vs R2**), and C256 to
+  **24,396–24,528 tok/s @ 94.9–96.2 mJ/tok** (**2.01x vs vLLM/FPRv1**, **+25–26% vs R2**).
+- **>100K tok/s single-prompt prefill (`32K–128K`).** 32K prefill chunks (`CAP=8192/rank`), dead-tail skip, fused
+  SwiGLU+to_local+CP-send, `T`-span `moe_x2`+FP8, zero-copy host inputs, and wait-free optimal **128-SM** DeepGEMM
+  dispatch (`dg_fast.h`, removing global mutex contention and GPU 3's 118-SM penalty) reach **77.6–79.4K tok/s** at 8K
+  (**+49–53% vs R2**), **101.6–102.7K** at 32K, **102.3–102.8K** at 64K (**+57–58% vs R2**, **3.2x vs vLLM 0.32.0**),
+  and **99.7–102.2K** at 128K (**+56–60% vs R2**).
+- **Adaptive mixed prefill chunking (`rank_scheduler.cpp`).** Dynamically steps prefill chunk size down to
+  `4096`/`2048` rows/rank with guaranteed decode interleaving whenever decode seats are active, slashing mixed C32
+  decode ITL under simultaneous `2×64K` prefills from `~325–650 ms` stalls down to **17.0 ms P50 / 75.8 ms P95** while
+  keeping pure prefill completely unthrottled (`>102K tok/s`).
+- **Native C++ piecewise `T`-span CUDA graphs (`driver.cpp`).** Captures and replays contiguous non-indexer `T`-span
+  segments (`5` graph launches + `4` eager `idx` boundaries per step via a persistent per-rank MemPool), cutting host
+  launch overhead across mixed steps.
+- **39.0M HBM KV cache (`+9.3M` vs R11, `+6.0M` vs R8F, `21x+` vs vLLM 0.32.0).** Shares one `_cxx_emb_tmp` buffer per
+  rank across all 136 `onebk` A-views (`ENG_MIXED_CXX_EMB_SHARED=1`, reclaiming `5.55 GB/GPU`) and tightens
+  `engine_reserve_bytes=17.8 GB`, yielding **39.0M HBM KV tokens** (`18.4 GB/rank`, `0` spill) with ~6.7–7.5 GiB free
+  headroom per GPU.
 
 ## Performance
 
 8K prompts, 2,048 output tokens, thinking off, 600 W, aggregate decode tok/s at *n* concurrent streams (`Cn`).
 
-### Against stock vLLM 0.32.0 at 600 W (estimate)
+### Against stock vLLM 0.32.0 and R2 at 600 W
 
 Stock vLLM 0.32.0 with DSpark (`k=5`) was measured on the same 4x H200 host power-capped at ~200 W and scaled to 600 W
-using in-session hardware bandwidth/GEMM ratios (x1.5–2 decode, x2.5–3.5 prefill). `ds41h` R8F is measured at 600 W with
-DSpark `k=3`.
+using in-session hardware bandwidth/GEMM ratios (x1.5–2 decode, x2.5–3.5 prefill). `ds41h` R2 and R12 are measured
+directly at 600 W (`R2` with DSpark `k=3`, `R12` with adaptive DSpark `k ∈ {3, 7}`).
 
-| | Stock, ~200 W (meas.) | Stock, 600 W (est.) | ds41h R8F, 600 W | Gain at 600 W |
-|---|---:|---:|---:|---:|
-| Decode, 1 stream | 300 tok/s | 450–600 tok/s | **607–630 tok/s** (`6.18 ms`) | ~1.05–1.4x |
-| Decode, 128 streams | — | doesn't fit | **16.6–17.1K tok/s** (`28.0 ms`) | — |
-| Decode, 256 streams | — | doesn't fit | **23.1–23.6K tok/s** (`41.0 ms`) | — |
-| Prefill, 8K–128K | 11.2K tok/s | 27–38K tok/s | **69–97K tok/s** | **~2.5–3.0x** |
-| KV cache (HBM) | 613K tokens | 613K tokens | **33.0M tokens** | **18x+ (54x raw)** |
+| Metric | Stock vLLM 0.32.0 (600 W est.) | `ds41h` R2 (600 W) | **`ds41h` R12 (600 W)** | Gain vs vLLM 0.32.0 | Gain vs `R2` |
+|---|---:|---:|---:|---:|---:|
+| Decode C1 (1 stream) | 450–600 tok/s (525 mid) | 622 tok/s | **727–805 tok/s** (`900` peak, `7.8 ms`) | **1.4x** | **+17–29%** |
+| Decode C64 (8K) | doesn't fit | 9,000–9,115 tok/s | **13,454–13,601 tok/s** | doesn't fit | **+48–51%** |
+| Decode C128 (8K) | doesn't fit | 14,325 tok/s | **19,229–19,278 tok/s** | doesn't fit | **+34–35%** |
+| Decode C256 (8K) | doesn't fit (`FPRv1`: 12.2K) | 19,462–19,499 tok/s | **24,396–24,528 tok/s** (`94.9 mJ/tok`) | **2.01x** (vs `FPRv1`) | **+25–26%** |
+| Prefill 8K | 27–38K tok/s | 52.0K tok/s | **77.6–79.4K tok/s** | **~2.5x** | **+49–53%** |
+| Prefill 32K–64K | 27–38K tok/s (32K mid) | ~65.0K tok/s | **101.6–102.8K tok/s** | **3.2x** | **+57–58%** |
+| Prefill 128K | 27–38K tok/s | ~64.0K tok/s | **99.7–102.2K tok/s** | **3.2x** | **+56–60%** |
+| Mixed C32 ITL (2×64K PF) | stalls | ~325–650 ms | **17.0 ms P50 / 75.8 ms P95** | — | **~19x lower P50** |
+| First token at 290K | — | 4.71 s | **3.17 s** (`91.5–94.0K tok/s`) | — | **-33% TTFT** |
+| KV cache (HBM) | 613K tokens | 67.8M (38.6M @ 24K pf) | **39.0M tokens** (`0` spill) | **21x+ (63.6x raw)** | Sized for 630K + 32K pf |
 
-### Against prior ds41h releases (measured, 600 W)
+### Progression across ds41h releases (measured, 600 W)
 
-| Metric | `FPRv1` (vLLM) | `R2` | `R3` | `R6` | **`R8F`** | Gain vs `R2` |
-|---|---:|---:|---:|---:|---:|---:|
-| Decode C1 | 530 | 622 | 642 | 601–666 | **607–630** (`6.18 ms`) | ~parity |
-| Decode C64 | 6,759 | 9,000–9,115 | 8,964 | 9,836 | **10,217–10,411** (`22.76 ms`) | **+12–16%** |
-| Decode C128 | — | 14,325 | 14,405 | 15,824–16,154 | **16,593–17,103** (`27.95–28.30 ms`) | **+16–19%** |
-| Decode C256 (window) | 12,203 | 19,462–19,499 | 19,426 | 22,012–22,601 | **23,114–23,576** (`41.04 ms`) | **+19–21%** |
-| Decode C256 energy | — | — | — | 107.6 mJ/tok | **100.6 mJ/tok** | — |
-| Prefill 8K | 53K | 52K | 57.0K | 69.0–71.0K | **69.0–71.0K** | **+33–37%** |
-| Prefill 64K / 128K | 61K | ~65K | 66.4–67.5K | 97.2K / 95.6K | **97.2K / 95.6K** | **+47–50%** |
-| First token at 290K | — | 4.71 s | 4.45 s | 3.17 s (`90.2K`) | **3.17 s** (`90.2K`) | **-33% TTFT** |
-| HBM KV cache | ~21M | 67.8M | 67.5M | 33.2M | **33.0M** (`0` spill) | Sized for 630K + 24K pf |
+| Metric | `FPRv1` (vLLM 0.32) | `R2` | `R3` | `R6` | `R8F` | **`R12`** | Gain vs `R2` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Decode C1 | 530 | 622 | 642 | 601–666 | 607–630 | **727–805** (`900` peak) | **+17–29%** |
+| Decode C64 | 6,759 | 9,000–9,115 | 8,964 | 9,836 | 10,217–10,411 | **13,454–13,601** | **+48–51%** |
+| Decode C128 | — | 14,325 | 14,405 | 15,824–16,154 | 16,593–17,103 | **19,229–19,278** | **+34–35%** |
+| Decode C256 (window) | 12,203 | 19,462–19,499 | 19,426 | 22,012–22,601 | 23,114–23,576 | **24,396–24,528** | **+25–26%** |
+| Decode C256 energy | — | — | — | 107.6 mJ/tok | 100.6 mJ/tok | **94.9–96.2 mJ/tok** | — |
+| Prefill 8K | 53K | 52K | 57.0K | 69.0–71.0K | 69.0–71.0K | **77.6–79.4K** | **+49–53%** |
+| Prefill 64K / 128K | 61K | ~65K | 66.4–67.5K | 97.2K / 95.6K | 97.2K / 95.6K | **102.8K / 102.2K** | **+58–60%** |
+| Mixed C32 ITL (2×64K PF) | — | ~325–650 ms | ~325–650 ms | ~325–650 ms | ~325–650 ms | **17.0 ms P50 / 75.8 ms P95** | **~19x lower P50** |
+| First token at 290K | — | 4.71 s | 4.45 s | 3.17 s | 3.17 s | **3.17 s** (`91.5–94.0K`) | **-33% TTFT** |
+| HBM KV cache | ~21M | 67.8M | 67.5M | 33.2M | 33.0M | **39.0M** (`0` spill) | Sized for 630K + 32K pf |
 
-Decode ranges for `R8F` span live public TLS `:8000` (`~8,295` prompt tokens, e.g. `23,114 tok/s` / `41.04 ms/step` at
-C256, `100.6 mJ/tok`) and private `:8100` (`8,192` prompt tokens, e.g. `17,103 tok/s` at C128, `23,576 tok/s` at C256).
-On a 10-minute sustained 85-conversation multi-turn agentic soak (contexts up to 630K tokens), the R6+ prefill/serving
-stack completes **2,632 requests** with **0 errors**, **97%+** steady-state prefix-cache hit rate, **3,150–3,740 out/s**
-(**42–48 tok/s/req**), **0.84–1.04 s** median TTFT, and **3.5–4.9 GiB** free VRAM per GPU.
+## Quick demo
+
+Once `switch_native.sh` reports `warm-up done`, R12 exposes a standard OpenAI-compatible HTTPS API on `:8000` (or plain
+HTTP on `127.0.0.1:8100` with `NATIVE_PRIVATE=1`):
+
+```bash
+# 1. Streaming chat completion (sub-150 ms E2E, dynamic DSpark k in {3,7})
+curl -sS https://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v41-flash-h200",
+    "messages": [{"role": "user", "content": "Compute (147 * 23) - (89 * 4). Give ONLY the integer."}],
+    "temperature": 0, "max_tokens": 256, "stream": true
+  }'
+# -> 3025  (0.10 s wall, 47 reasoning+output tokens)
+```
+
+```python
+# 2. 72K-token needle-in-a-haystack in ~1.5 s end-to-end (~102K tok/s prefill)
+import time
+from openai import OpenAI
+
+client = OpenAI(base_url="https://127.0.0.1:8000/v1", api_key=API_KEY)
+filler = "The coastal observatory recorded barometric pressure, tide tables, and salinity readings. "
+prompt = filler * 2400 + "\nSECRET PASSCODE: CRIMSON-R12QC-84785.\n" + filler * 2000 + "\nReturn ONLY the passcode."
+
+t0 = time.perf_counter()
+r = client.chat.completions.create(
+    model="deepseek-v41-flash-h200",
+    messages=[{"role": "user", "content": prompt}],
+    temperature=0, max_tokens=128,
+)
+print(r.choices[0].message.content, f"({r.usage.prompt_tokens} tok in {time.perf_counter()-t0:.2f}s)")
+# -> CRIMSON-R12QC-84785 (72090 tok in 1.47s)
+```
 
 ## Requirements
 
@@ -101,15 +144,16 @@ bash deploy/h200/switch_native.sh                       # start, warm up, health
   benchmarks). Wait for `warm-up done` before sending traffic.
 - **Rollback.** `rollback_native.sh` restores the previous configuration; `watchdog.sh` and `mem_guard.sh` invoke it on
   fault (`touch $DS41H_RUN/NO_FALLBACK` pauses them).
-- **Required settings.** Served config is `fpr/config/h200_native.env` + `deploy/h200/native.env` (256 seats), with
-  `ENG_*_HEAD_PRECAPTURE_PRELOAD=0` and `PHYS_KEEP_GRAPHS=1`.
+- **Required settings.** Served config is `fpr/config/h200_r11_dynk.env` + `deploy/h200/native.env` (256 seats), with
+  `ENG_*_HEAD_PRECAPTURE_PRELOAD=0`, `PHYS_KEEP_GRAPHS=1`, `ENG_DG_FAST=1`, `ENG_MIXED_CXX_TGRAPH=1`, and
+  `ENG_MIXED_CXX_EMB_SHARED=1`.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `fpr/engine/`, `fpr/kernels/` | Model step, attention, indexer; Hopper CUDA kernels and loaders |
-| `fpr/core/`, `packages/nd/` | C++ scheduler, KV manager, block tables, engine process, native decode |
+| `fpr/engine/`, `fpr/kernels/` | Model step, attention, indexer, `dg_fast`, `T`-span CUDA graphs; Hopper CUDA kernels and loaders |
+| `fpr/core/`, `packages/nd/` | C++ scheduler (adaptive mixed prefill + dynamic-`k`), KV manager, block tables, engine process, native decode |
 | `frontend_cxx/` | Multi-reactor C++ HTTP/TLS API frontend |
 | `ds41h/`, `plugins/`, `patches/` | Shared kernels/hooks, vLLM plugins and patches |
 | `fpr/config/`, `scripts/`, `deploy/h200/` | Serving configuration, launchers, build, switch/rollback and guards |
