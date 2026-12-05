@@ -1575,10 +1575,11 @@ void RankScheduler::dyn_k_select(StepPlan& plan) {
     const double e_base = (1.0 - std::pow(p, (double)(k_base + 1))) / (1.0 - p);
     const double e_wide = (1.0 - std::pow(p, (double)(k_wide + 1))) / (1.0 - p);
     const double gain = e_wide / e_base;
-    // Measured step cost ratio k=7 vs k=3 (R11 calibrated): C1 ~1.12 (7.95ms/7.10ms), C2-64 ~1.20, C65-160 ~1.25, C161-256 ~1.44
-    const double cost_ratio = (S_tot == 1) ? 1.12 : (S_tot <= 64 ? 1.20 : (S_tot <= 160 ? 1.25 : 1.44));
-    const double drop_hyst = (S_tot == 1) ? 0.94 : 0.97;
-    const double rise_hyst = (S_tot == 1) ? 1.04 : 1.03;
+    // Measured step cost ratio k=7 vs k=3 (R11 calibrated):
+    // C1 ~1.34 (8.25ms/6.15ms on diverse tokens), C2-64 ~1.24, C65-160 ~1.40, C161-256 ~1.48.
+    const double cost_ratio = (S_tot == 1) ? 1.32 : (S_tot <= 64 ? 1.24 : (S_tot <= 160 ? 1.40 : 1.48));
+    const double drop_hyst = (S_tot == 1) ? 0.96 : 0.97;
+    const double rise_hyst = 1.03;
     if (dyn_k_dwell_left_ > 0) {
       dyn_k_dwell_left_ -= 1;
       want_wide = dyn_k_wide_;
@@ -1591,11 +1592,16 @@ void RankScheduler::dyn_k_select(StepPlan& plan) {
       want_wide = dyn_k_wide_;
     } else {
       dyn_k_narrow_streak_ += 1;
-      if (gain > cost_ratio * rise_hyst || dyn_k_narrow_streak_ >= adaptive_k_probe) {
+      if (gain > cost_ratio * rise_hyst) {
         dyn_k_wide_ = true;
         dyn_k_dwell_left_ = dyn_k_dwell;
         dyn_k_narrow_streak_ = 0;
-        if (gain <= cost_ratio * rise_hyst) stat("dyn_k_probe") += 1;
+      } else if (dyn_k_narrow_streak_ >= adaptive_k_probe) {
+        // Single-step wide probe: do not force an 8-step dwell if acceptance is still low.
+        dyn_k_wide_ = true;
+        dyn_k_dwell_left_ = 0;
+        dyn_k_narrow_streak_ = 0;
+        stat("dyn_k_probe") += 1;
       }
       want_wide = dyn_k_wide_;
     }
