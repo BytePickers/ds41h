@@ -269,6 +269,25 @@ bool pfa8_woa_m_ok(int64_t m) {
   return false;
 }
 
+bool pfa8_has_fast(int which, int64_t m, const PfAct8Layer& L) {
+  if (!fpr_dg_fast::enabled()) return true;
+  const int64_t ma = (m + 3) / 4 * 4;
+  fpr_dg_fast::ShapeKey sk;
+  if (which == kPfa8Qkv) {
+    sk = {fpr_dg_fast::kGemm, m, 1792, L.qkv_kp, 1792, ma};
+  } else if (which == kPfa8Qb) {
+    sk = {fpr_dg_fast::kGemm, m, 32768, L.qb_kp, 32768, ma};
+  } else if (which == kPfa8Woa) {
+    sk = {fpr_dg_fast::kEinsum, m, 1024, 4096, 8192, ma};
+  } else if (which == kPfa8Wob) {
+    sk = {fpr_dg_fast::kGemm, m, 5120, L.wob_kp, 5120, ma};
+  } else {
+    return false;
+  }
+  const fpr_dg_fast::Template* tpl = fpr_dg_fast::reg().find_waitfree(sk);
+  return tpl != nullptr && tpl->ok;
+}
+
 bool pfa8_applies(int rank, int layer, int which, int64_t R, int64_t* lo_out, int64_t* hi_out) {
   if (!g_pfa8_on || !g_pfa8_dg_ready || rank < 0 || rank >= AW_ || layer < 0 || layer >= 64) return false;
   if (!g_pfa8_r[rank].ready) return false;
@@ -279,6 +298,7 @@ bool pfa8_applies(int rank, int layer, int which, int64_t R, int64_t* lo_out, in
   const int64_t n = hi - lo;
   if (n < g_pfa8_min_m || n > g_pfa8_r[rank].max_rows) return false;
   const PfAct8Layer& L = g_pfa8[rank][layer];
+  if (!pfa8_has_fast(which, n, L)) return false;
   if (which == kPfa8Qkv) {
     if (!L.has_qkv || F_actq == nullptr) return false;
   } else if (which == kPfa8Qb) {
@@ -308,6 +328,7 @@ bool pfa8_applies_t(int rank, int layer, int which, int64_t R) {
     return false;
   if (!g_pfa8_r[rank].ready || R < 128 || R > g_pfa8_r[rank].max_rows) return false;
   const PfAct8Layer& L = g_pfa8[rank][layer];
+  if (!pfa8_has_fast(which, R, L)) return false;
   if (which == kPfa8Qb) return L.has_qb && F_actq != nullptr;
   if (which == kPfa8Woa) return L.has_woa && F_ropeq != nullptr && pfa8_woa_m_ok(R);
   if (which == kPfa8Wob) return L.has_wob && F_actq != nullptr;

@@ -29,6 +29,7 @@
 void agrs_lt_mm(at::Tensor& y, const at::Tensor& a, const at::Tensor& w, const char* site);
 void agrs_dg_init_ops();
 void agrs_dg_set_lock(int64_t lock_fn, int64_t unlock_fn);
+bool agrs_dg_fp8_has_fast(int64_t m, int64_t n, int64_t k, int64_t y_ld, int64_t xs_s1);
 bool agrs_dg_fp8_mm(at::Tensor& y, const at::Tensor& xq, const at::Tensor& xs, const at::Tensor& wq,
                     const at::Tensor& ws, int dev, cudaStream_t stream, bool allow_build = false);
 
@@ -358,6 +359,13 @@ int pm_core(const AgrsPmwsLayerArgs* a, bool rs) {
     const ShFp8Entry* she = (pm_sh_fp8_enabled() && T >= pm_sh_fp8_min_t() && (H % 16 == 0) && (Is % 16 == 0))
                                 ? find_sh_fp8(a->sw13)
                                 : nullptr;
+    if (she != nullptr) {
+      const int64_t ma_chk = (T + 3) / 4 * 4;
+      if (!agrs_dg_fp8_has_fast(T, she->n13, she->kp13, 2 * Is, ma_chk) ||
+          !agrs_dg_fp8_has_fast(T, she->n2, she->kp2, H, ma_chk)) {
+        she = nullptr;  // oddball T not in dg_fast -> use pre-warmed cuBLAS BF16 (never JIT DeepGEMM mid-collective)
+      }
+    }
     if (she != nullptr) {
       const int64_t MA = (T + 3) / 4 * 4;
       const auto d_dev = at::Device(at::kCUDA, static_cast<c10::DeviceIndex>(dev));

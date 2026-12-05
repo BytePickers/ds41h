@@ -71,6 +71,15 @@ void agrs_dg_init_ops() {
   g_dg_ready = true;
 }
 
+// Wait-free check: true iff dg_fast already has a pre-warmed template for this exact shape
+// (prevents runtime DeepGEMM JIT / cuModuleLoadData mid-collective, which deadlocks 4-GPU NVLink waits).
+bool agrs_dg_fp8_has_fast(int64_t m, int64_t n, int64_t k, int64_t y_ld, int64_t xs_s1) {
+  if (!fpr_dg_fast::enabled()) return true;
+  const fpr_dg_fast::ShapeKey sk{fpr_dg_fast::kGemm, m, n, k, y_ld, xs_s1};
+  const fpr_dg_fast::Template* tpl = fpr_dg_fast::reg().find_waitfree(sk);
+  return tpl != nullptr && tpl->ok;
+}
+
 // R6: DeepGEMM FP8 1D2D GEMM for shared expert inside pm_core (thread-safe across 4 rank threads)
 bool agrs_dg_fp8_mm(at::Tensor& y, const at::Tensor& xq, const at::Tensor& xs, const at::Tensor& wq,
                     const at::Tensor& ws, int dev, cudaStream_t stream, bool allow_build) {
