@@ -1227,7 +1227,8 @@ void RankScheduler::fill_prefill(StepPlan& plan, std::vector<RankLoad>& loads, d
     bool last = start + n >= q.prefill_end;
     SeqWork w;
     w.rid = q.rid; w.rank = q.rank; w.kind = "prefill"; w.start = start; w.n = n; w.cached_upto = q.cached_tokens;
-    w.replay_start = q.replay_start; w.last_chunk = last; w.score = q.score; w.forced = q.forced; w.uid = q.uid;
+    w.replay_start = q.replay_start; w.prefill_rem = last ? 0 : std::max<int64_t>(0, q.prefill_end - (start + n));
+    w.last_chunk = last; w.score = q.score; w.forced = q.forced; w.uid = q.uid;
     w.images = images_in(q, start, start + n);
     plan.work.push_back(std::move(w));
     q.last_pf_step = plan.step;
@@ -1454,7 +1455,8 @@ bool RankScheduler::cp_prefill(StepPlan& plan, std::vector<RankLoad>& loads, std
     }
     SeqWork w;
     w.rid = q.rid; w.rank = owner; w.kind = "prefill"; w.start = owner_start; w.n = owner_n; w.cached_upto = q.cached_tokens;
-    w.replay_start = q.replay_start; w.last_chunk = last; w.score = false; w.forced = q.forced; w.uid = q.uid;
+    w.replay_start = q.replay_start; w.prefill_rem = last ? 0 : std::max<int64_t>(0, q.prefill_end - end);
+    w.last_chunk = last; w.score = false; w.forced = q.forced; w.uid = q.uid;
     w.has_cp = true;
     w.cp = CPRole{q.uid, q.rid, owner, subs, (int32_t)(Rn - 1)};
     w.images = images_in(q, owner_start, end);

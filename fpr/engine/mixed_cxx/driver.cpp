@@ -57,6 +57,10 @@ const bool g_stamp = [] {
   const char* e = std::getenv("ENG_MIXED_CXX_STAMP");
   return e != nullptr && e[0] == '1';
 }();
+const bool g_gprof = [] {
+  const char* e = std::getenv("ENG_MIXED_CXX_GPROF");
+  return e != nullptr && e[0] == '1';
+}();
 struct alignas(64) Stamp {
   int64_t issue_ns = 0, wait_ns = 0, lag_ns = 0, max_issue_ns = 0, max_wait_ns = 0, max_lag_ns = 0, spans = 0;
 };
@@ -467,7 +471,35 @@ int run_entry(int r, const FprProgEntry& e) {
   }
 }
 
+static const char* kind_name(int kind) {
+  switch (kind) {
+    case FPR_K_BD: return "bd";
+    case FPR_K_ROUTER: return "router";
+    case FPR_K_AG: return "ag";
+    case FPR_K_AGCE_JOIN: return "agce_join";
+    case FPR_K_RS: return "rs";
+    case FPR_K_FINAL: return "final";
+    case FPR_K_JOIN: return "join";
+    case FPR_K_WAITEV: return "waitev";
+    default: {
+      const int i = kind - FPR_K_OWNER0;
+      if (i >= 0 && i < (int)g_owner_name.size()) return g_owner_name[i].c_str();
+      return "unk";
+    }
+  }
+}
+
 int run_program(int r, const FprProgEntry* p, int64_t n, int64_t* at) {
+  const bool prof = g_gprof && r == 0 && n > 8;
+  static std::vector<cudaEvent_t> g_pevs;
+  if (prof) {
+    while ((int64_t)g_pevs.size() <= n) {
+      cudaEvent_t ev = nullptr;
+      cudaEventCreate(&ev);
+      g_pevs.push_back(ev);
+    }
+    cudaEventRecord(g_pevs[0], g_rank[0].main);
+  }
   for (int64_t i = 0; i < n; ++i) {
     int rc;
     try {
@@ -482,6 +514,33 @@ int run_program(int r, const FprProgEntry* p, int64_t n, int64_t* at) {
                                                  ": FPR status " + std::to_string(rc);
       return rc;
     }
+    if (prof) cudaEventRecord(g_pevs[i + 1], g_rank[0].main);
+  }
+  if (prof) {
+    cudaEventSynchronize(g_pevs[n]);
+    float tot_ms = 0.f;
+    cudaEventElapsedTime(&tot_ms, g_pevs[0], g_pevs[n]);
+    std::unordered_map<std::string, std::pair<int, double>> acc;
+    int lmin = 999, lmax = -1;
+    for (int64_t i = 0; i < n; ++i) {
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, g_pevs[i], g_pevs[i + 1]);
+      auto& v = acc[kind_name(p[i].kind)];
+      v.first += 1;
+      v.second += ms;
+      if (p[i].layer >= 0) {
+        lmin = std::min(lmin, (int)p[i].layer);
+        lmax = std::max(lmax, (int)p[i].layer);
+      }
+    }
+    std::vector<std::pair<std::string, std::pair<int, double>>> rows(acc.begin(), acc.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+    std::fprintf(stderr, "GPROF span n=%lld L=[%d..%d] vcount=%lld gpu_ms=%.2f:",
+                 (long long)n, lmin, lmax, (long long)g_sp[0].moe_vcount, tot_ms);
+    for (const auto& kv : rows) {
+      std::fprintf(stderr, " %s=%.2fms(%d)", kv.first.c_str(), kv.second.second, kv.second.first);
+    }
+    std::fprintf(stderr, "\n");
   }
   return FPR_OK;
 }

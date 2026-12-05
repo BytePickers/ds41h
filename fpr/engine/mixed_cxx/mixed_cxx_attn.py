@@ -165,6 +165,11 @@ def setup(drv) -> None:
                 x.register_table(GK.build().__file__, "gatherk")
             except Exception as e:
                 E.log(f"mixed_cxx_attn: gatherk not available ({e}): bucket A prefill attention stays Python")
+            try:
+                from kernels.p1 import p1k as P1K
+                x.register_table(P1K.build().__file__, "p1")
+            except Exception as e:
+                E.log(f"mixed_cxx_attn: p1k not available ({e}): to_local stays ATen")
         idx_reg = bool(_register_idx(drv))
         for r, d in enumerate(E.devs):
             with torch.cuda.device(d):

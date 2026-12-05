@@ -37,33 +37,44 @@ Status build_inputs(const InputsSnap& snap, const RankTables& tab, InputsOut* ou
     return bad(err, "scratch slot outside int32 (si[:, 0] = scratch)");
   const int64_t ns = n ? (int64_t)tab.sample_rows.size() : 0;
   if (ns > R) return bad(err, "sample rows > R");
-  // _upload_v2 (dev_pos False): every field rewritten
-  std::vector<int64_t> pos(R, 0), tok(R, 0), own(R, snap.scratch), samp(R, 0);
-  std::vector<int32_t> si(R * W, -1), sl(R, 1);
-  std::vector<uint8_t> valid(R, 0);
-  for (int64_t i = 0; i < R; ++i) si[i * W] = (int32_t)snap.scratch;
+  // _upload_v2 (dev_pos False): write every field directly into out->blob (zero temporary vectors / double-copies)
+  const InLayout L = in_layout(R);
+  out->blob.resize((size_t)L.bytes);
+  uint8_t* base = out->blob.data();
+  auto* pos = reinterpret_cast<int64_t*>(base + L.off[IN_POS]);
+  auto* tok = reinterpret_cast<int64_t*>(base + L.off[IN_TOK]);
+  auto* own = reinterpret_cast<int64_t*>(base + L.off[IN_OWN]);
+  auto* samp = reinterpret_cast<int64_t*>(base + L.off[IN_SAMP]);
+  auto* si = reinterpret_cast<int32_t*>(base + L.off[IN_SI]);
+  auto* sl = reinterpret_cast<int32_t*>(base + L.off[IN_SL]);
+  auto* valid = base + L.off[IN_VALID];
   if (n) {
     const int64_t repl = snap.hsd ? 0 : 1000;   // decode rows: -1 = the engine's device next ids (HSD); else a fixed id
     for (int64_t i = 0; i < n; ++i) {
       const int64_t t = tab.tokens[i];
       tok[i] = t < 0 ? repl : t;
-      pos[i] = tab.positions[i];
-      own[i] = tab.own_slot[i];
-      sl[i] = tab.sl[i];
-      valid[i] = 1;
     }
-    std::copy(tab.si.begin(), tab.si.begin() + n * W, si.begin());
-    for (int64_t j = 0; j < ns; ++j) samp[j] = tab.sample_rows[j];
+    std::memcpy(pos, tab.positions.data(), (size_t)n * sizeof(int64_t));
+    std::memcpy(own, tab.own_slot.data(), (size_t)n * sizeof(int64_t));
+    std::memcpy(sl, tab.sl.data(), (size_t)n * sizeof(int32_t));
+    std::memset(valid, 1, (size_t)n);
+    std::memcpy(si, tab.si.data(), (size_t)(n * W) * sizeof(int32_t));
+    if (ns) {
+      for (int64_t j = 0; j < ns; ++j) samp[j] = tab.sample_rows[j];
+    }
   }
-  const InLayout L = in_layout(R);
-  out->blob.assign(L.bytes, 0);
-  std::memcpy(out->blob.data() + L.off[IN_POS], pos.data(), R * 8);
-  std::memcpy(out->blob.data() + L.off[IN_TOK], tok.data(), R * 8);
-  std::memcpy(out->blob.data() + L.off[IN_OWN], own.data(), R * 8);
-  std::memcpy(out->blob.data() + L.off[IN_SAMP], samp.data(), R * 8);
-  std::memcpy(out->blob.data() + L.off[IN_SI], si.data(), R * W * 4);
-  std::memcpy(out->blob.data() + L.off[IN_SL], sl.data(), R * 4);
-  std::memcpy(out->blob.data() + L.off[IN_VALID], valid.data(), R);
+  if (ns < R) std::memset(samp + ns, 0, (size_t)(R - ns) * sizeof(int64_t));
+  if (n < R) {
+    const int64_t pad = R - n;
+    std::memset(pos + n, 0, (size_t)pad * sizeof(int64_t));
+    std::memset(tok + n, 0, (size_t)pad * sizeof(int64_t));
+    std::fill_n(own + n, pad, snap.scratch);
+    std::fill_n(sl + n, pad, int32_t(1));
+    std::memset(valid + n, 0, (size_t)pad);
+    std::memset(si + n * W, 0xff, (size_t)(pad * W) * sizeof(int32_t));
+    const int32_t sc32 = (int32_t)snap.scratch;
+    for (int64_t i = n; i < R; ++i) si[i * W] = sc32;
+  }
   out->n = n;
   out->n_sample = ns;
   out->rows.clear();

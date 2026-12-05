@@ -324,6 +324,10 @@ Status build_mixed(const MixedSnap& s, const std::vector<StepBatch>& b, const st
   P.ops.push_back(op(MixedOpKind::NEW_SCHEDS, 'A'));
   P.ops.back().per_layer = s.per_layer_plans;
   for (int r = 0; r < W; ++r) build_scheds(s, s.per_layer_plans, false, P.A[r].pf, &P.A[r].sched, &P.A[r].sched_dec);
+  bool any_tail = false;
+  for (int r = 0; r < W; ++r)
+    if (!b[r].tail_rows.empty() || !b[r].sample_rows.empty()) any_tail = true;
+  if (!any_tail) P.segT.clear();
   P.l20 = s.l20_tail && !s.mixed_graphs && !s.dbg_sync && !P.cp && has(P.segA, 20) && !P.segT.empty() && P.segA.back() == 20;
   // ---- the T bucket (ENG_MIXED_PRESTEP: before A's issue)
   std::vector<StepBatch> tb;
@@ -350,16 +354,32 @@ Status build_mixed(const MixedSnap& s, const std::vector<StepBatch>& b, const st
   }
   if (s.cxx_pieces) P.ops.push_back(op(MixedOpKind::SET_STEP, 'A'));
   if (s.mixed_graphs && !s.dbg_sync) {
-    P.ops.push_back(issue_op(MixedOpKind::ISSUE_MIXED, 'A', P.segA, P.segT.empty(), true));
+    P.ops.push_back(issue_op(MixedOpKind::ISSUE_MIXED, 'A', P.segA, P.segT.empty() && any_tail, true));
   } else if (P.l20) {
     std::vector<int32_t> s1(P.segA.begin(), P.segA.end() - 1);
     P.ops.push_back(issue_op(MixedOpKind::ISSUE, 'A', s1, false, true));
     P.ops.push_back(op(MixedOpKind::L20_HEAD, 'A'));
     stat("l20_tail_steps");
   } else {
-    P.ops.push_back(issue_op(MixedOpKind::ISSUE, 'A', P.segA, P.segT.empty(), true));
+    P.ops.push_back(issue_op(MixedOpKind::ISSUE, 'A', P.segA, P.segT.empty() && any_tail, true));
   }
-  if (P.segT.empty()) {                             // no tail segment: bucket A's head ran in the body (no stats)
+  if (P.segT.empty()) {                             // no tail segment: either no layers > 20 or zero tail/sample rows (intermediate prefill chunk)
+    if (!any_tail) {
+      for (int r = 0; r < W; ++r) P.ops.push_back(op(MixedOpKind::JOIN_MIX, 'A', r));
+      P.ops.push_back(op(MixedOpKind::SYNC));
+      if (P.cp) P.ops.push_back(op(MixedOpKind::CP_DONE));
+      if (s.pf_ws && mixed_steps_before % 200 == 199) P.ops.push_back(op(MixedOpKind::LOG));
+      P.ops.push_back(op(MixedOpKind::MEM_AFTER_STEP));
+      stat("steps");
+      stat("mixed_steps");
+      for (int r = 0; r < W; ++r) P.ops.push_back(op(MixedOpKind::HEAD_RESULT, 'A', r));
+      if (s.mixed_graphs) P.native_refusal = "mixed_graphs";
+      else if (s.dbg_sync) P.native_refusal = "dbg_sync";
+      else if (s.poison) P.native_refusal = "poison";
+      else if (s.mm_on && mm_rows(s, b, tables)) P.native_refusal = "mm: image rows";
+      else if (!s.upload_v2) P.native_refusal = "upload_v1";
+      return Status::OK;
+    }
     P.ops.push_back(op(MixedOpKind::SYNC));
     if (P.cp) P.ops.push_back(op(MixedOpKind::CP_DONE));
     for (int r = 0; r < W; ++r) P.ops.push_back(op(MixedOpKind::HEAD_RESULT, 'A', r));

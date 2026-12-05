@@ -116,6 +116,11 @@ def setup(drv) -> None:
         x.register_table(lr, "moe_v4r")
         x.register_table(E.mext[0].__file__, "moe_raw")
         x.register_table(E.r2.__file__, "route2")
+        if getattr(E, "_x2", None) is not None:
+            try:
+                x.register_table(E._x2.__file__, "moe_x2")
+            except Exception as ex_x2:  # noqa: BLE001
+                E.log(f"mixed_cxx_moe: moe_x2 C ABI not registered ({ex_x2}): fork stays moe_v4")
         fork_tables = True
     except Exception as ex:  # noqa: BLE001
         E.log(f"mixed_cxx_moe: fork tables not registered ({type(ex).__name__}: {ex}): fork variants stay Python")

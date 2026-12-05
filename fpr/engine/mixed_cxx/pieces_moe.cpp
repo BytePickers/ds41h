@@ -18,6 +18,7 @@
 #include "mixed_plan.h"
 #include "fpr_lt.h"   // the pool-thread shared-expert GEMMs through fpr_lt's closed algo set; this .so =
                       // fpr_mixed_cxx, warmed by driver.cpp's FPR_LT_DEFINE_WARM_ENTRY(fpr_mixed_cxx_lt_warm))
+#include "../../kernels/moe_x2/moe_x2_cabi.h"
 
 namespace {
 constexpr int MW = 4;
@@ -27,6 +28,7 @@ struct MoeRank {
   cudaStream_t main = nullptr, side = nullptr;  // the rank's streams (thread warm-up)
   void* scratch = nullptr;                      // >= 48 KiB device scratch (Python-owned) for the warm-up mm
   int64_t scratch_bytes = 0;
+  int32_t* x2ctr = nullptr;                     // int32 [4] zeroed device counter for moe_x2 fork path
 };
 MoeRank g_mr[MW];
 // handle table: fixed slots (no reallocation under the driver threads), a free list; add / free from Python (no span
@@ -40,6 +42,14 @@ FprFn F_layer = nullptr, F_layer_rs = nullptr;                         // agrs_p
 FprFn F_v4_route2r = nullptr, F_v4_g1 = nullptr, F_v4_g2 = nullptr;     // moe_v4r / moe_v4
 FprFn F_r2r = nullptr, F_r2 = nullptr;                                  // route2
 FprFn F_swiglu = nullptr, F_prepr5 = nullptr, F_raw_g1 = nullptr, F_raw_g2 = nullptr, F_combine = nullptr;   // moe_raw
+FprFn F_x2_run = nullptr;                                               // moe_x2 (W4A8 fork MoE for T span)
+bool fork_moe_x2_on() {
+  static const bool on = []() {
+    const char* e = std::getenv("ENG_FORK_MOE_X2");
+    return !e || e[0] != '0';
+  }();
+  return on;
+}
 inline int ck(cudaError_t e) { return e == cudaSuccess ? FPR_OK : FPR_E_CUDA; }
 
 // ATen views on the piece's buffers (no allocation)
@@ -85,13 +95,38 @@ int fork_moe(const FprPieceMoe* p) {
     }
     if ((rc = F_r2(&p->r2))) return rc;
   }
-  if ((rc = F_prepr5(&p->prepr5))) return rc;
-  if (p->fork_gemm == 0) {
-    if ((rc = F_v4_g1(&p->v4_g1))) return rc;
-    if ((rc = F_v4_g2(&p->v4_g2))) return rc;
+  if (p->fork_gemm == 0 && F_x2_run != nullptr && fork_moe_x2_on() && p->Tall >= 128 && g_mr[p->rank].x2ctr != nullptr &&
+      p->fork_route == 0 && p->v4_route.ecs_bytes >= 800) {
+    const int64_t max_ec = p->v4_route.ecs_bytes / 800;
+    const int64_t nsr = p->Tall < 2560 ? p->Tall : 2560;
+    const int64_t nsl = nsr * 6 + 7 * max_ec;
+    FprMoeX2RunArgs xa{};
+    xa.call = {p->main, dev, p->rank};
+    xa.w13 = p->v4_g1.w13;
+    xa.s13 = p->v4_g1.s13;
+    xa.w2 = p->v4_g2.w2;
+    xa.s2 = p->v4_g2.s2;
+    xa.E = p->v4_g1.E;
+    xa.x = p->fall;
+    xa.T = p->Tall;
+    xa.ecs = p->v4_g1.ecs;
+    xa.counts = p->v4_g1.counts;
+    xa.img = const_cast<void*>(p->v4_g1.img);
+    xa.img_bytes = nsl * 10240;
+    xa.himg = p->v4_g1.himg;
+    xa.himg_bytes = nsl * 1152;
+    xa.yout = p->v4_g2.yout;
+    xa.ctr = g_mr[p->rank].x2ctr;
+    if ((rc = F_x2_run(&xa)) != FPR_OK) return rc;
   } else {
-    if ((rc = F_raw_g1(&p->raw_g1))) return rc;
-    if ((rc = F_raw_g2(&p->raw_g2))) return rc;
+    if ((rc = F_prepr5(&p->prepr5))) return rc;
+    if (p->fork_gemm == 0) {
+      if ((rc = F_v4_g1(&p->v4_g1))) return rc;
+      if ((rc = F_v4_g2(&p->v4_g2))) return rc;
+    } else {
+      if ((rc = F_raw_g1(&p->raw_g1))) return rc;
+      if ((rc = F_raw_g2(&p->raw_g2))) return rc;
+    }
   }
   if ((rc = ck(cudaStreamWaitEvent(p->main, p->ev1, 0)))) return rc;            // cur.wait_event(ev1)
   return F_combine(&p->combine);                                                // e.combine(Y, slotmap, sh, part)
@@ -138,6 +173,10 @@ bool moe_init_rank(int r, int device) {
   k.dev = device;
   if (!k.ev0) C10_CUDA_CHECK(cudaEventCreateWithFlags(&k.ev0, cudaEventDisableTiming));
   if (!k.ev1) C10_CUDA_CHECK(cudaEventCreateWithFlags(&k.ev1, cudaEventDisableTiming));
+  if (!k.x2ctr) {
+    C10_CUDA_CHECK(cudaMalloc(&k.x2ctr, 4 * sizeof(int32_t)));
+    C10_CUDA_CHECK(cudaMemset(k.x2ctr, 0, 4 * sizeof(int32_t)));
+  }
   F_layer = fpr_drv_fn("agrs_pmws", "agrs_pmws.layer", (int64_t)sizeof(AgrsPmwsLayerArgs));
   F_layer_rs = fpr_drv_fn("agrs_pmws", "agrs_pmws.layer_rs", (int64_t)sizeof(AgrsPmwsLayerArgs));
   return F_layer != nullptr && F_layer_rs != nullptr;
@@ -170,6 +209,12 @@ bool moe_init_fork_rank(int r, int device) {
   FprRoute2InitArgs ri{};
   ri.c.stream = nullptr, ri.c.device = device, ri.c.rank = r;
   TORCH_CHECK(fpr_drv_fn("route2", "route2.init", (int64_t)sizeof(FprRoute2InitArgs))(&ri) == FPR_OK, "pieces_moe: route2.init");
+  FprFn x2_init = fpr_drv_fn("moe_x2", "moe_x2.init", (int64_t)sizeof(FprMoeX2InitArgs));
+  FprFn x2_run = fpr_drv_fn("moe_x2", "moe_x2.run_w4a8", (int64_t)sizeof(FprMoeX2RunArgs));
+  if (x2_init && x2_run) {
+    FprMoeX2InitArgs xi{device, 0};
+    if (x2_init(&xi) == FPR_OK) F_x2_run = x2_run;
+  }
   return true;
 }
 

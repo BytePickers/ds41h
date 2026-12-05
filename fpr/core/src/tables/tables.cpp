@@ -83,7 +83,10 @@ Status build_step_batch(const StepPlan& plan, const KVViews& kv, int64_t bt, int
     se.uid = w.uid;
     se.wver = sk->wver;
     se.inc = sk->inc;
-    se.tail_row0 = (int32_t)((w.kind == "decode" || se.score) ? row : row + std::max<int64_t>(0, w.n - SLIDING_WINDOW));
+    const int64_t need_tail = (w.kind == "decode" || se.score)
+        ? w.n
+        : std::max<int64_t>(0, std::min<int64_t>(w.n, SLIDING_WINDOW - w.prefill_rem));
+    se.tail_row0 = (int32_t)(row + (w.n - need_tail));
     const int32_t slot = (int32_t)sb.seqs.size();
     const std::vector<int64_t>& pages = *sk->pages;
     const WindowTable& win = *sk->window;

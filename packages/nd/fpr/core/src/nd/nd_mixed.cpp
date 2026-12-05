@@ -1171,6 +1171,14 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
                             std::vector<StepResult>* out, std::string* err) {
   const auto t0 = std::chrono::steady_clock::now();
   const int W = h_->n_ranks;
+  // Zero-tail intermediate prefill step: no head ran, zero tokens sampled
+  if (mh.cur.n_req == 0 && mh.cur.dseqs.empty()) {
+    out->assign((size_t)W, StepResult{});
+    for (int r = 0; r < W && r < (int)b.size(); ++r) {
+      (*out)[(size_t)r].rank = r;
+      (*out)[(size_t)r].step = b[(size_t)r].step;
+    }
+  } else {
   // head_result per rank: HSD.result's copies (synchronous: the step is synced) + the formula + J history
   Handle tmp;
   tmp.cur = mh.cur;
@@ -1199,6 +1207,7 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
   }
   results_from(&tmp, ns.data(), smp.data(), &b);   // (jY) ACCSTAT's context bin reads b[r].seqs[si].start
   *out = tmp.res;
+  }
   // head_result's sync-loop record: prev_seq[rid] = (rank, seq index, serial) for the step's batches, CP helpers excluded
   for (int r = 0; r < W && r < (int)b.size(); ++r)
     for (size_t si = 0; si < b[r].seqs.size(); ++si) {
@@ -1252,11 +1261,16 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
 }
 
 Status Engine::finish(Ctx* c, std::vector<StepResult>* out, std::string* err) {
-  if (c == nullptr || c != mx_ctx_.get() || !c->headed || c->launched != h_->n_ranks) {
+  const bool zero_tail = (c != nullptr && c == mx_ctx_.get() && !c->headed && c->launched == 0);
+  if (c == nullptr || c != mx_ctx_.get() || (!zero_tail && (!c->headed || c->launched != h_->n_ranks))) {
     if (err) *err = "nd_mixed: finish without prepare_head + every rank's h1_launch";
     return Status::INTERNAL;
   }
   std::unique_ptr<Ctx> cx = std::move(mx_ctx_);   // freed on return (whatever the status: a failure is fatal anyway)
+  if (zero_tail) {
+    cx->mh = MixedHead{};
+    cx->mh.cur.n_req = 0;
+  }
   // prev-of on the step's batches as the worker gave them (head_result(r, stT[r], batches[r]): the same seq order as rb)
   Status s = mixed_finish(cx->mh, cx->b, cx->mb, out, err);
   if (s != Status::OK) return Status::INTERNAL;

@@ -18,7 +18,7 @@ struct CPRole {                       // interfaces.CPRole
 struct SeqWork {                      // scheduler.SeqWork, the same fields
   Rid rid; int32_t rank; std::string kind;          // "decode" | "prefill" | "cp" (a CP helper shadow); score is a flag
   int64_t start;                      // -1 = device-resolved (D13 async decode)
-  int64_t n, cached_upto = 0, replay_start = 0;
+  int64_t n, cached_upto = 0, replay_start = 0, prefill_rem = 0;
   bool last_chunk = false, score = false, forced = false;
   int32_t uid = -1; int64_t known = -1;
   bool has_cp = false; CPRole cp;

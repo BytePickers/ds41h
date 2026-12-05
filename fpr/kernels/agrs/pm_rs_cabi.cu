@@ -169,6 +169,55 @@ __global__ void __launch_bounds__(1024) k_pm_act_quant_128(const __nv_bfloat16* 
   }
 }
 
+// R12: Fused clamped SwiGLU + UE8M0 1x128 FP8 quant for prefill shared expert sh2 (eliminates hv BF16 HBM round-trip)
+__global__ void __launch_bounds__(1024) k_pm_swiglu_quant_128(const __nv_bfloat16* __restrict__ gu, int Is, int KP,
+                                                              uint8_t* __restrict__ q, float* __restrict__ s, int MA) {
+  const int row = blockIdx.x;
+  const int kb = threadIdx.x / 8;
+  const int sub = threadIdx.x % 8;
+  const bool valid = kb < KP / 128;
+  const int col = kb * 128 + sub * 16;
+  unsigned w[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+  if (valid && col < Is) {
+    const uint4* gp = reinterpret_cast<const uint4*>(gu + long(row) * 2 * Is + col);
+    const uint4* up = reinterpret_cast<const uint4*>(gu + long(row) * 2 * Is + Is + col);
+    const uint4 g0 = __ldg(gp), g1 = __ldg(gp + 1);
+    const uint4 u0 = __ldg(up), u1 = __ldg(up + 1);
+    const unsigned gw[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+    const unsigned uw[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float2 gf = __bfloat1622float2(pm_as_bf162(gw[i]));
+      const float2 uf = __bfloat1622float2(pm_as_bf162(uw[i]));
+      const float ga = fminf(gf.x, 10.f), gb = fminf(gf.y, 10.f);
+      const float ua = fminf(fmaxf(uf.x, -10.f), 10.f), ub = fminf(fmaxf(uf.y, -10.f), 10.f);
+      w[i] = pm_as_u32(__floats2bfloat162_rn(ga / (1.f + __expf(-ga)) * ua, gb / (1.f + __expf(-gb)) * ub));
+    }
+  }
+  __nv_bfloat162 m2 = __habs2(pm_as_bf162(w[0]));
+#pragma unroll
+  for (int i = 1; i < 8; ++i) m2 = __hmax2(m2, __habs2(pm_as_bf162(w[i])));
+  float amax = fmaxf(__low2float(m2), __high2float(m2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+  const int e = quant_exp(amax, AMAX_FLOOR);
+  const float scale = pow2(e);
+  const float inv = pow2(-e);
+  const __nv_bfloat162 inv2 = __floats2bfloat162_rn(inv, inv);
+  unsigned o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const unsigned a = pm_as_u32(__hmul2(pm_as_bf162(w[2 * i]), inv2));
+    const unsigned b = pm_as_u32(__hmul2(pm_as_bf162(w[2 * i + 1]), inv2));
+    o[i] = pm_e4m3x2_bf162(a) | (pm_e4m3x2_bf162(b) << 16);
+  }
+  if (valid) {
+    *reinterpret_cast<uint4*>(q + long(row) * KP + col) = make_uint4(o[0], o[1], o[2], o[3]);
+    if (sub == 0) s[long(kb) * MA + row] = scale;
+  }
+}
+
 // R6: direct RS push for W4A8 0x95/0xA5 (v2=9/10 already reduced shared + routed into src [T, H])
 __global__ void __launch_bounds__(256) k_pm_push_direct(const __nv_bfloat16* __restrict__ src, int H, RsPeers rp,
                                                         const int* __restrict__ nv, int W, int R, int compact, int rank,
@@ -324,14 +373,12 @@ int pm_core(const AgrsPmwsLayerArgs* a, bool rs) {
       at::Tensor w13q = at::for_blob(const_cast<void*>(she->w13_q), {she->n13, she->kp13}).options(at::TensorOptions().dtype(at::kFloat8_e4m3fn).device(d_dev)).target_device(d_dev).make_tensor();
       at::Tensor w13s = at::for_blob(const_cast<void*>(she->w13_s), {she->ws13_sz[0], she->ws13_sz[1]}).strides({she->ws13_st[0], she->ws13_st[1]}).options(at::TensorOptions().dtype(at::kFloat).device(d_dev)).target_device(d_dev).make_tensor();
       if (!agrs_dg_fp8_mm(guv, xq13, xs13, w13q, w13s, dev, stream)) return FPR_E_INIT;
-      g_swiglu(guv.data_ptr(), hv.data_ptr(), int(T), int(Is), stream);
-      if (cudaGetLastError() != cudaSuccess) return FPR_E_CUDA;
-      // sh2: quantize hv [T, Is] -> e4m3 [T, kp2] + MN-major scales [T, kp2/128]
+      // R12: fused SwiGLU + 1x128 FP8 quant directly from guv -> hq2, hs2 (skips hv BF16 HBM round-trip)
       uint8_t* hq2_p = base + L.xs;
       float* hs2_p = reinterpret_cast<float*>(base + L.xs + c_up(T * she->kp2));
       const int th2 = int(((she->kp2 / 128) * 8 + 31) / 32 * 32);
-      k_pm_act_quant_128<<<unsigned(T), unsigned(th2), 0, stream>>>(
-          reinterpret_cast<const __nv_bfloat16*>(a->hsh), long(Is), int(Is), int(she->kp2), hq2_p, hs2_p, int(MA));
+      k_pm_swiglu_quant_128<<<unsigned(T), unsigned(th2), 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(a->gu), int(Is), int(she->kp2), hq2_p, hs2_p, int(MA));
       if (cudaGetLastError() != cudaSuccess) return FPR_E_CUDA;
       at::Tensor hq2 = at::for_blob(hq2_p, {T, she->kp2}).options(at::TensorOptions().dtype(at::kFloat8_e4m3fn).device(d_dev)).target_device(d_dev).make_tensor();
       at::Tensor hs2 = at::for_blob(hs2_p, {T, she->kp2 / 128}).strides({1, MA}).options(at::TensorOptions().dtype(at::kFloat).device(d_dev)).target_device(d_dev).make_tensor();

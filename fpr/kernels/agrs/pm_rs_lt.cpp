@@ -76,7 +76,18 @@ bool agrs_dg_fp8_mm(at::Tensor& y, const at::Tensor& xq, const at::Tensor& xs, c
   DgLockGuard lk;
   if (!g_dg_ready || dev < 0 || dev >= 32) return false;
   c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(stream, static_cast<c10::DeviceIndex>(dev)));
-  const int64_t target_sms = std::max<int64_t>(1, int64_t(g_dg_base_sms[dev]) - 2 * int64_t(dev));
+  // Strictly obey attn_act8.py's mod-8 per-GPU disjoint residue (4-2*d mod 8) to prevent DeepGEMM JIT cache collisions.
+  int64_t target_sms = std::max<int64_t>(1, int64_t(g_dg_base_sms[dev]) - 2 * int64_t(dev));
+  if (g_dg_base_sms[dev] >= 132 && dev >= 0 && dev < 4) {
+    const int64_t M = xq.size(0), N = wq.size(0);
+    if (M >= 24576 && N == 2560) {
+      static constexpr int64_t kSh1Big[4] = {124, 130, 128, 126};
+      target_sms = kSh1Big[dev];
+    } else {
+      static constexpr int64_t kFast[4] = {132, 130, 128, 118};
+      target_sms = kFast[dev];
+    }
+  }
   torch::jit::Stack st;
   g_dg_get_sms->callBoxed(&st);
   const int64_t old_sms = st.back().toInt();

@@ -31,6 +31,7 @@
 
 #include "pieces_attn.h"   // (first: pieces.h's FprStepParams, which driver_api.h uses)
 #include "driver_api.h"
+#include "../../kernels/p1/p1_cabi.h"
 
 namespace {
 // the pointers are this rank's by construction (Python's views of rank r's state). Also one driver query less
@@ -147,6 +148,7 @@ FprFn F_prep2 = nullptr, F_bmax = nullptr, F_topk = nullptr, F_cand_logits = nul
 FprAttnIdxStep g_idx_step[4];   // per rank, the segment's idx values (attn_set_idx_step)
 FprAttnPfStep g_pf_step[4];     // per rank, the step's attn_prefill.Plan (attn_set_pf_step; stage 1c-1)
 FprFn F_gather = nullptr;       // gatherk.gather (the K gather of the prefill attention)
+FprFn F_to_local = nullptr;     // p1.to_local (fused 0-alloc CUDA kernel replacing 12 ATen ops)
 c10::OperatorHandle* g_fmla_pf = nullptr;   // _flashmla_C::sparse_prefill_fwd
 
 // per rank: FlashMLA's per-(segment, plan key) tile-scheduler metadata (Python: the FlashMLASchedMeta of c["sched"]),
@@ -292,6 +294,35 @@ bool pfa8_applies(int rank, int layer, int which, int64_t R, int64_t* lo_out, in
   return true;
 }
 
+bool pfa8_t_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("ENG_PF_ACT8_T");
+    return !e || e[0] != '0';
+  }();
+  return on;
+}
+
+bool pfa8_applies_t(int rank, int layer, int which, int64_t R) {
+  if (!g_pfa8_on || !g_pfa8_dg_ready || !pfa8_t_enabled() || rank < 0 || rank >= AW_ || layer < 0 || layer >= 64)
+    return false;
+  if (!g_pfa8_r[rank].ready || R < 128 || R > g_pfa8_r[rank].max_rows) return false;
+  const PfAct8Layer& L = g_pfa8[rank][layer];
+  if (which == kPfa8Qb) return L.has_qb && F_actq != nullptr;
+  if (which == kPfa8Woa) return L.has_woa && F_ropeq != nullptr && pfa8_woa_m_ok(R);
+  if (which == kPfa8Wob) return L.has_wob && F_actq != nullptr;
+  return false;
+}
+
+int64_t pfa8_target_sms(int dev) {
+  // Strictly obey attn_act8.py's mod-8 per-GPU disjoint residue (4-2*d mod 8) while avoiding GPU 3's 126-SM cliff.
+  const int base = g_pfa8_base_sms[dev];
+  if (base >= 132) {
+    static constexpr int64_t kSms[4] = {132, 130, 128, 118};
+    if (dev >= 0 && dev < 4) return kSms[dev];
+  }
+  return std::max<int64_t>(1, int64_t(base) - 2 * int64_t(dev));
+}
+
 int pa_act8_mm(int rank, int dev, cudaStream_t stream, const void* x_ptr, int64_t x_ld, int64_t m, int64_t k,
                int64_t kp, const at::Tensor& w, const at::Tensor& ws, void* y_ptr, int64_t y_n, int64_t y_ld) {
   const PfAct8Rank& rk = g_pfa8_r[rank];
@@ -315,7 +346,7 @@ int pa_act8_mm(int rank, int dev, cudaStream_t stream, const void* x_ptr, int64_
   at::Tensor y = bf16_2d(y_ptr, m, y_n, y_ld, dev);
   std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
   const c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(stream, static_cast<c10::DeviceIndex>(dev)));
-  const int64_t target_sms = std::max<int64_t>(1, int64_t(g_pfa8_base_sms[dev]) - 2 * int64_t(dev));
+  const int64_t target_sms = pfa8_target_sms(dev);
   torch::jit::Stack st;
   g_pfa8_dg_get_sms->callBoxed(&st);
   const int64_t old_sms = st.back().toInt();
@@ -364,7 +395,7 @@ int pa_act8_woa(int rank, int dev, cudaStream_t stream, const void* o_ptr, const
   at::Tensor z3 = blob(z_ptr, {m, 8, 1024}, {z_ld, 1024, 1}, bf);
   std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
   const c10::cuda::CUDAStreamGuard sg(c10::cuda::getStreamFromExternal(stream, static_cast<c10::DeviceIndex>(dev)));
-  const int64_t target_sms = std::max<int64_t>(1, int64_t(g_pfa8_base_sms[dev]) - 2 * int64_t(dev));
+  const int64_t target_sms = pfa8_target_sms(dev);
   torch::jit::Stack st;
   g_pfa8_dg_get_sms->callBoxed(&st);
   const int64_t old_sms = st.back().toInt();
@@ -454,13 +485,25 @@ static int pf_attend(const FprPieceAttnB* p, FprAttnPfStep* ps) {
     const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(p->main, (c10::DeviceIndex)d));
     if (ratio && redo_comb) {   // to_local: the rows' global top-512 slots -> local compressed positions (pl.loc)
       const int64_t rpp = 64 / ratio;
-      at::Tensor ti = blob(const_cast<int32_t*>(static_cast<const int32_t*>(p->pf_ti)) + lo * 512, {n, 512}, i32);
-      at::Tensor inv = blob(const_cast<void*>(ps->inv), {ps->n_inv}, i32);
-      at::Tensor gl = ti.to(at::kLong).clamp_min(0);
-      at::Tensor blk = inv.index({gl.div(rpp, "floor")});
-      at::Tensor loc = blk.to(at::kLong) * rpp + gl.remainder(rpp);
-      at::Tensor out = blob(ps->loc, {n, 512}, i32);
-      at::where_out(out, ti.ge(0).logical_and(blk.ge(0)), loc.to(at::kInt), at::full_like(ti, -1));
+      if (F_to_local != nullptr) {
+        FprP1ToLocalArgs tl{};
+        tl.call = {p->main, d, p->rank};
+        tl.ti = static_cast<const int32_t*>(p->pf_ti) + lo * 512;
+        tl.inv = static_cast<const int32_t*>(ps->inv);
+        tl.n_inv = ps->n_inv;
+        tl.loc = static_cast<int32_t*>(ps->loc);
+        tl.n = n;
+        tl.rpp = rpp;
+        if ((rc = thr_rc(F_to_local(&tl), "attn_pf p1.to_local")) != FPR_OK) return rc;
+      } else {
+        at::Tensor ti = blob(const_cast<int32_t*>(static_cast<const int32_t*>(p->pf_ti)) + lo * 512, {n, 512}, i32);
+        at::Tensor inv = blob(const_cast<void*>(ps->inv), {ps->n_inv}, i32);
+        at::Tensor gl = ti.to(at::kLong).clamp_min(0);
+        at::Tensor blk = inv.index({gl.div(rpp, "floor")});
+        at::Tensor loc = blk.to(at::kLong) * rpp + gl.remainder(rpp);
+        at::Tensor out = blob(ps->loc, {n, 512}, i32);
+        at::where_out(out, ti.ge(0).logical_and(blk.ge(0)), loc.to(at::kInt), at::full_like(ti, -1));
+      }
     }
     if (ps->ws_ratio != ratio) {        // another ratio's layout overwrote the workspace
       ps->ws_ratio = ratio;
@@ -597,9 +640,12 @@ static int attn_b_check(const FprPieceAttnB* p, int layer) {
 static int attn_b_ins(const FprPieceAttnB* p) {
   int rc;
   int64_t lo = 0, hi = 0;
-  if (p->pf && (p->qb.x_ld % 8 == 0) && p->qb.ldy == 32768 &&
-      pfa8_applies(p->rank, p->layer, kPfa8Qb, p->R, &lo, &hi) &&
-      (p->qdq || (lo == 0 && hi == p->R && F_rope_q_insert != nullptr))) {
+  const bool qb_fp8 =
+      (p->qb.x_ld % 8 == 0) && p->qb.ldy == 32768 &&
+      ((p->pf && pfa8_applies(p->rank, p->layer, kPfa8Qb, p->R, &lo, &hi)) ||
+       (!p->pf && pfa8_applies_t(p->rank, p->layer, kPfa8Qb, p->R) && ((lo = 0), (hi = p->R), true))) &&
+      (p->qdq || (lo == 0 && hi == p->R && F_rope_q_insert != nullptr));
+  if (qb_fp8) {
     const int64_t q_n = p->qdq ? p->q_n : p->qb.y_cols;
     const int64_t q_k = p->qdq ? p->q_k : p->qb.kx;
     const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
@@ -684,9 +730,14 @@ static int attn_b_att(const FprPieceAttnB* p, bool pf = false) {
     const int64_t R = p->R;
     const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::Device(at::kCUDA, p->device));
     int64_t lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
-    const bool use_woa = p->pf && p->z_ld == 8192 && pfa8_applies(p->rank, p->layer, kPfa8Woa, R, &lo_a, &hi_a);
-    const bool use_wob = p->pf && (p->z_ld % 8 == 0) && p->y_ld == 5120 &&
-                         pfa8_applies(p->rank, p->layer, kPfa8Wob, R, &lo_b, &hi_b);
+    const bool use_woa =
+        p->z_ld == 8192 &&
+        ((p->pf && pfa8_applies(p->rank, p->layer, kPfa8Woa, R, &lo_a, &hi_a)) ||
+         (!p->pf && pfa8_applies_t(p->rank, p->layer, kPfa8Woa, R) && ((lo_a = 0), (hi_a = R), true)));
+    const bool use_wob =
+        (p->z_ld % 8 == 0) && p->y_ld == 5120 &&
+        ((p->pf && pfa8_applies(p->rank, p->layer, kPfa8Wob, R, &lo_b, &hi_b)) ||
+         (!p->pf && pfa8_applies_t(p->rank, p->layer, kPfa8Wob, R) && ((lo_b = 0), (hi_b = R), true)));
     const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
     if (use_woa) {
       auto* o_u16 = static_cast<uint16_t*>(p->wo_o);
@@ -807,10 +858,14 @@ static int attn_b_att(const FprPieceAttnB* p, bool pf = false) {
   }
   if (p->wo == 1) {   // ENG_WO_W8A16: kd.inv_rope(o), then _WoW8's w8a16 wo_a / wo_b
     int64_t lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
-    const bool use_woa = p->pf && p->woa8.ldy == 8192 && pfa8_applies(p->rank, p->layer, kPfa8Woa, p->R, &lo_a, &hi_a) &&
-                         lo_a == 0 && hi_a == p->R;
-    const bool use_wob = p->pf && (p->wob8.x_ld % 8 == 0) && p->wob8.ldy == 5120 &&
-                         pfa8_applies(p->rank, p->layer, kPfa8Wob, p->R, &lo_b, &hi_b) && lo_b == 0 && hi_b == p->R;
+    const bool use_woa =
+        p->woa8.ldy == 8192 &&
+        ((p->pf && pfa8_applies(p->rank, p->layer, kPfa8Woa, p->R, &lo_a, &hi_a) && lo_a == 0 && hi_a == p->R) ||
+         (!p->pf && pfa8_applies_t(p->rank, p->layer, kPfa8Woa, p->R)));
+    const bool use_wob =
+        (p->wob8.x_ld % 8 == 0) && p->wob8.ldy == 5120 &&
+        ((p->pf && pfa8_applies(p->rank, p->layer, kPfa8Wob, p->R, &lo_b, &hi_b) && lo_b == 0 && hi_b == p->R) ||
+         (!p->pf && pfa8_applies_t(p->rank, p->layer, kPfa8Wob, p->R)));
     const PfAct8Layer& L = g_pfa8[p->rank][p->layer];
     if (use_woa) {
       try {
@@ -1302,6 +1357,7 @@ void attn_init_rank(int r, int device) {
   if (g_fmla_dec == nullptr)
     g_fmla_dec = new c10::OperatorHandle(c10::Dispatcher::singleton().findSchemaOrThrow("_flashmla_C::sparse_decode_fwd", ""));
   F_gather = fpr_drv_fn("gatherk", "gatherk.gather", (int64_t)sizeof(FprGatherkGatherArgs));   // (stage 1c-1; optional)
+  F_to_local = fpr_drv_fn("p1", "p1.to_local", (int64_t)sizeof(FprP1ToLocalArgs));             // fused 0-alloc to_local
   if (g_fmla_pf == nullptr) {
     auto h = c10::Dispatcher::singleton().findSchema({"_flashmla_C::sparse_prefill_fwd", ""});
     if (h.has_value()) g_fmla_pf = new c10::OperatorHandle(*h);
@@ -1603,11 +1659,11 @@ int cp_send(int r, int layer, int kind) {
     try {
       cudaStream_t rs = g_rank_stream(r);
       const c10::cuda::CUDAStreamGuard g(c10::cuda::getStreamFromExternal(rs, (c10::DeviceIndex)M.src_dev));
-      // = cp.py: self._pg(r).index_select(0, src)[:, o:o + n].contiguous()   (x2: self._wsec(r)...)
+      // Slice dim 1 BEFORE index_select so we only gather M.len bytes/row (1 layer) instead of M.src_ld (all 21 layers).
       at::Tensor data = u8_rows(M.src_base, M.src_rows, M.src_ld, M.src_dev)
-                            .index_select(0, i64_vec(M.src_idx, M.n, M.src_dev))
                             .slice(1, M.off, M.off + M.len)
-                            .contiguous();
+                            .index_select(0, i64_vec(M.src_idx, M.n, M.src_dev));
+      if (!data.is_contiguous()) data = data.contiguous();
       at::Tensor buf;
       {   // the receive buffer from the receiver's CP mail stream's pool (cp.py _send, MAIL_STREAM)
         const c10::cuda::CUDAStreamGuard gm(
