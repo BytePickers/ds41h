@@ -1183,7 +1183,7 @@ Status Engine::mixed_finish(const MixedHead& mh, const std::vector<StepBatch>& b
   Handle tmp;
   tmp.cur = mh.cur;
   ResSet& set = res_[NRING];
-  const int64_t n = mh.cur.n_req, K1 = cfg_.k + 1;
+  const int64_t n = mh.cur.n_req, K1 = std::max(cfg_.k, cfg_.hsd.lane_k) + 1;
   std::array<const int32_t*, NW> ns{};
   std::array<const int64_t*, NW> smp{};
   std::vector<int> act;
