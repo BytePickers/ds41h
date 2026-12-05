@@ -59,6 +59,7 @@ _EXT = {}
 # (vLLM never meets
 # the bug: one process per GPU.)
 DG_PERDEV = os.environ.get("ATTN_ACT8_DG_PERDEV", "1") == "1"
+DG_WOB320_FIX = os.environ.get("ATTN_ACT8_DG_WOB320_FIX", "1") == "1"
 _DG = {}
 _DG_LOCK = threading.Lock()
 
@@ -78,8 +79,9 @@ def dg_num_sms() -> int:
 class _dg_device:
     """with _dg_device(t): DeepGEMM calls for t's GPU (see DG_PERDEV); restores the previous SM count (thread-safe)."""
 
-    def __init__(self, t: torch.Tensor):
+    def __init__(self, t: torch.Tensor, sms_override: int | None = None):
         self.d = t.device.index if DG_PERDEV else None
+        self.sms_override = sms_override
 
     def __enter__(self):
         if self.d is not None:
@@ -87,7 +89,7 @@ class _dg_device:
             try:
                 m = _dg()
                 self.old = int(m.get_num_sms())
-                m.set_num_sms(_DG["base"] - 2 * self.d)
+                m.set_num_sms(self.sms_override if self.sms_override is not None else (_DG["base"] - 2 * self.d))
             except BaseException:
                 _DG_LOCK.release()
                 raise
@@ -177,13 +179,23 @@ def ropeq():
     return _EXT["rq"]
 
 
+def _woa_sms_override(o: torch.Tensor) -> int | None:
+    if not DG_WOB320_FIX or not DG_PERDEV:
+        return None
+    m = o.shape[0]
+    if m in (320, 384):
+        # Disjoint per-GPU SM counts (base - 2*d - 16: 116,114,112,110) avoid DeepGEMM heuristic cliff (-4.7us/L)
+        return _DG.get("base", 132) - 2 * o.device.index - 16
+    return None
+
+
 def wo_a(P: dict, o: torch.Tensor, pos: torch.Tensor, cos_sin: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
     """z [n, 8, 1024] bf16 = FP8 wo_a of the attention output o [n, 64, 512] bf16 (RoPE dims still rotated: the inverse
     RoPE is fused into the quant). Production's DS41H_PREFILL_WOA + ROPEQ path per rank."""
     from vllm.utils.deep_gemm import fp8_einsum
 
     oq, osc = ropeq().inv_rope_fp8_quant(o, pos, cos_sin, 8)
-    with _dg_device(o):
+    with _dg_device(o, sms_override=_woa_sms_override(o)):
         fp8_einsum("bhr,hdr->bhd", (oq, osc), P["wo_a"], z, recipe=(1, 128, 128))
     return z
 
@@ -196,6 +208,59 @@ def applies(layer: int, which: str, n_rows: int) -> bool:
     return layer < 20 or (layer == 20 and which == "qkv")
 
 
+def _gemm_sms_override(d: int, m: int, n: int, k: int) -> int | None:
+    if not DG_WOB320_FIX or not DG_PERDEV:
+        return None
+    base = _DG.get("base", 132)
+    # Strictly disjoint per-GPU SM counts (base - 2*d - 8*step -> residue 4-2*d mod 8) prevent DeepGEMM JIT cache collisions.
+    if n == 5120 and k == 8192:  # wo_b
+        if m == 128 and d in (1, 2):
+            return base - 2 * d - 16  # 114,112 SMs: 22.3->21.0us (-0.05ms/step at C64)
+        if m == 320 and d == 0:
+            return base - 8  # 124 SMs: 47.1us -> 28.6us (-0.74ms/step)
+        if m == 256 and d < 3:
+            return base - 2 * d - 8  # 124,122,120 SMs: -1.4us/L
+    elif n == 32768 and k == 1280:  # q_b
+        if m in (128, 512) and d == 3:
+            return base - 2 * d - 16  # 110 SMs: -0.9us/L at C64, 56.0->51.2us (-0.19ms/step) at C256
+    elif n == 1792 and k == 5120:  # qkv
+        if m == 128 and d == 1:
+            return base - 2 * d - 32  # 98 SMs: 14.3->12.7us (-0.06ms/step at C64)
+        if (m == 256 and d == 0) or (m == 512 and d < 3):
+            return base - 2 * d - 8  # 124 / 124,122,120 SMs: -2.5us/L
+    elif n == 1152 and k == 5120:  # sh13 (shared expert gate+up)
+        if m in (512, 1024):
+            return base - 2 * d - (16 if d < 3 else 8)  # 116,114,112,118 SMs: -1.0us/L at C64, -4.0us/L (-0.16ms) at C128
+        if m in (1280, 1536) and d == 0:
+            return base - 8  # 124 SMs: 16.9->15.3us / 24.0->20.6us
+        if m == 2048:
+            return base - 2 * d - 24  # 108,106,104,102 SMs: 38.0->27.5us (-0.42ms/step at C256!)
+    elif n == 5120 and k in (576, 640):  # sh2 (shared expert down)
+        if m == 512 and (k == 640 or d in (1, 3)):
+            return base - 2 * d - 16  # 116,114,112,110 SMs: 14.5->12.5us (-0.08ms/step at C64)
+        if m == 1024 and d == 2:
+            return base - 2 * d - 8  # 120 SMs: 15.9->11.6us (-0.17ms/step at C128!)
+        if m == 1280:
+            return base - 2 * d - (24 if d == 0 else 16)  # 108,114,112,110 SMs: 18.2->16.8us (-0.06ms/step at C160)
+        if m == 1536 and d == 2:
+            return base - 2 * d - 16  # 112 SMs: 26.7->19.3us (-0.30ms/step!)
+        if m == 1536 and d == 3:
+            return base - 2 * d - 8  # 118 SMs: 17.2->15.7us
+        if m == 2048:
+            return base - 2 * d - (24 if d == 0 else 16)  # 108,114,112,110 SMs: 23.9->21.7us (-0.09ms/step at C256)
+    return None
+
+
+def _gemm_q(xq: torch.Tensor, xs: torch.Tensor, fw, out: torch.Tensor) -> torch.Tensor:
+    from vllm.utils.deep_gemm import fp8_gemm_nt
+
+    y = torch.empty((xq.shape[0], fw.n), dtype=torch.bfloat16, device=xq.device) if out is None else out
+    sms_ov = _gemm_sms_override(xq.device.index, xq.shape[0], fw.n, xq.shape[1])
+    with _dg_device(xq, sms_override=sms_ov):
+        fp8_gemm_nt((xq, xs), (fw.w, fw.ws), y, is_deep_gemm_e8m0_used=False)
+    return y
+
+
 def _gemm(x: torch.Tensor, fw, out: torch.Tensor) -> torch.Tensor:
     DL = deploy_linear()
     from vllm.utils.deep_gemm import fp8_gemm_nt
@@ -206,7 +271,8 @@ def _gemm(x: torch.Tensor, fw, out: torch.Tensor) -> torch.Tensor:
         x2d = x2d.contiguous()
     xq, xs = DL.act_quant(x2d, fw.kp)
     y = torch.empty((x2d.shape[0], fw.n), dtype=torch.bfloat16, device=x.device) if out is None else out
-    with _dg_device(x):
+    sms_ov = _gemm_sms_override(x.device.index, x2d.shape[0], fw.n, x2d.shape[1])
+    with _dg_device(x, sms_override=sms_ov):
         fp8_gemm_nt((xq, xs), (fw.w, fw.ws), y, is_deep_gemm_e8m0_used=False)
     return y.view(*lead, fw.n)
 

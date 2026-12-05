@@ -78,6 +78,9 @@
 #ifndef X2_GQ8_FAST
 #define X2_GQ8_FAST 1  // R8: k_gather_q8 skips tok<0 padding zero-writes (inv=0, img only holds finite e4m3) + st_cs_v4
 #endif
+#ifndef X2_GQ8_CS
+#define X2_GQ8_CS 2    // R11: 1 = always st_cs_v4, 0 = always WB, 2 = adaptive WB for S<=4096 (<=20MB fits 50MB L2) else CS
+#endif
 #ifndef X2_ABL
 #define X2_ABL 0  // W4A8 timing ablations (results invalid): 1 no wgmma (dequant + fold only), 2 no fold (wgmma only),
                  // 3 no dequant (raw words as A), 4 no scale extraction (constant scales)
@@ -239,7 +242,7 @@
 #endif
 
 namespace mx {  // (own extension module: the names do not clash with moe_x)
-constexpr int D = 5120, IR = 576, NMAX = 64, MAXEC = 512, SMEM_MAX = 227 * 1024, ECB = 800;
+constexpr int D = 5120, IR = 576, NMAX = 64, MAXEC = 640, PL_CH = MAXEC / 32, SMEM_MAX = 227 * 1024, ECB = 800;
 
 struct EC {  // = moe_v4 / route2 EC record
   int e, n_real, n_pad, pad;
@@ -297,7 +300,7 @@ struct Cfg<2> {  // GEMM2: K = 576 = 9 k64 steps; rows: 64 per warpgroup
 };
 struct Plan {  // in SMEM, identical in every CTA
   unsigned short order[MAXEC];  // EC indices, n_pad descending (stable)
-  unsigned short cnt[16][8];    // per 32-EC chunk and bucket: count, then exclusive prefix over chunks
+  unsigned short cnt[PL_CH][8]; // per 32-EC chunk and bucket: count, then exclusive prefix over chunks
   int base[9];                  // bucket bases (bucket b = n_pad 64 - 8 b)
   int nec;
   int info[MAXEC];  // e | n_pad << 16
@@ -483,7 +486,7 @@ struct Args {
 __device__ __forceinline__ void build_plan(Plan& pl, const EC* __restrict__ ecs, const int* __restrict__ counts) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
   const int nec = min(counts[0], MAXEC);
-  for (int k = warp; k < 16; k += nw) {
+  for (int k = warp; k < PL_CH; k += nw) {
     const int x = 32 * k + lane;
     int b = 8;
     if (x < nec) {
@@ -503,7 +506,7 @@ __device__ __forceinline__ void build_plan(Plan& pl, const EC* __restrict__ ecs,
   __syncthreads();
   if (tid < 8) {  // exclusive prefix over chunks per bucket; totals into base[] (temporarily)
     int run = 0;
-    for (int k = 0; k < 16; ++k) {
+    for (int k = 0; k < PL_CH; ++k) {
       const int v = pl.cnt[k][tid];
       pl.cnt[k][tid] = (unsigned short)run;
       run += v;
@@ -517,7 +520,7 @@ __device__ __forceinline__ void build_plan(Plan& pl, const EC* __restrict__ ecs,
     pl.nec = nec;
   }
   __syncthreads();
-  for (int k = warp; k < 16; k += nw) {
+  for (int k = warp; k < PL_CH; k += nw) {
     const int x = 32 * k + lane;
     const int b = x < nec ? 8 - (pl.info[x] >> 16) / 8 : 8;
     unsigned mine = 0;
@@ -559,8 +562,9 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
     for (int i = 0; i < npend; ++i) bulk(pend[i].dst, pend[i].src, pend[i].bytes, pend[i].mb, pb);
     npend = 0;
   };
+  const bool use_dyn = (MX_DYN == 2) ? (MODE != 1 || a.counts[3] < 8500 * 10240) : (MX_DYN != 0);
   auto grab = [&]() -> int {
-    if (MX_DYN) return atomicAdd(a.ctr, 1);
+    if (use_dyn) return atomicAdd(a.ctr, 1);
     const int r = k++;
     return r * G + ((r & 1) ? G - 1 - bx : bx);
   };
@@ -569,7 +573,7 @@ __device__ __forceinline__ void producer(const Args<MODE>& a, char* ring, uint64
     const bool end = item >= nitems;
     int next = 0;
     if (!end) next = grab();
-    if (end && MX_DYN && item == nitems + G - 1) {  // every CTA has made its last grab: reset (completed at L2 before
+    if (end && use_dyn && item == nitems + G - 1) {  // every CTA has made its last grab: reset (completed at L2 before
       const int old = atomicExch(a.ctr, 0);         // this CTA exits: a PDL-launched next GEMM2 grabs from 0)
       asm volatile("" ::"r"(old));
       __threadfence();
@@ -1403,9 +1407,9 @@ __device__ __forceinline__ void run_item_w8(const Args<1>& a, char* ring, uint64
         const int n = 8 * nb + 2 * tq + hh;
         float hv = 0.f;
         if (ec->tok[n] >= 0) {
-          const float iv = ec->inv[n];
-          const float gt = fminf(acc[4 * nb + hh] * EPI * iv, 10.f);
-          const float up = fminf(fmaxf(acc[4 * nb + 2 + hh] * EPI * iv, -10.f), 10.f);
+          const float eiv = EPI * ec->inv[n];
+          const float gt = fminf(acc[4 * nb + hh] * eiv, 10.f);
+          const float up = fminf(fmaxf(acc[4 * nb + 2 + hh] * eiv, -10.f), 10.f);
           hv = (X2_FASTEPI ? __fdividef(gt, 1.f + __expf(-gt)) : gt / (1.f + expf(-gt))) * up * float(X2_G2_FSCALE);
         }
         hb[sw64(n, kg & 63)] = (char)__nv_cvt_float_to_fp8(hv, __NV_SATFINITE, __NV_E4M3);
@@ -1613,13 +1617,13 @@ __device__ __forceinline__ void run_item_w8g2_impl(const Args<2>& a, char* ring,
 #pragma unroll
     for (int nb = t0 / 8; nb < t0 / 8 + 2 && nb < N / 8; ++nb)
 #pragma unroll
-      for (int rs = 0; rs < 2; ++rs)
+      for (int jj = 0; jj < 2; ++jj) {
+        const int n_tok = 8 * nb + 2 * tq + jj;
+        const float sc_epi = X2_G2_FIXED ? ((X2_SFMA ? 64.f : 1.f) * (1.f / float(X2_G2_FSCALE)) * ec->wt[n_tok]) : (X2_SFMA ? 64.f : 1.f);
 #pragma unroll
-        for (int jj = 0; jj < 2; ++jj) {
-          const int n_tok = 8 * nb + 2 * tq + jj;
-          const float sc_epi = X2_G2_FIXED ? ((X2_SFMA ? 64.f : 1.f) * (1.f / float(X2_G2_FSCALE)) * ec->wt[n_tok]) : (X2_SFMA ? 64.f : 1.f);
+        for (int rs = 0; rs < 2; ++rs)
           stg[(n_tok - t0) * 16 + g + 8 * rs] = __float2bfloat16_rn(acc[4 * nb + 2 * rs + jj] * sc_epi);
-        }
+      }
     __syncwarp();
     const int n = t0 + (lane >> 1);
     if (n < N && n < enr) {
@@ -1908,15 +1912,34 @@ __global__ void __launch_bounds__(256) k_gather_q8(const char* __restrict__ qtok
     if (tok >= 0) {
       const int src_c = c8 ^ (n & 7);
       const char* qrow = qtok + (size_t)tok * D + (size_t)src_c * 16;
+      if constexpr (X2_GQ8_FAST) {
+        // Batch all 5 __ldg loads per half BEFORE st_cs_v4 so asm volatile("memory") never serializes LDGs!
 #pragma unroll
-      for (int sl = 0; sl < 40; sl += 4) {
-        const int s = sl + w4;
-        const uint4 v = __ldg((const uint4*)(qrow + (size_t)s * 128));
-        void* dp = dbase + (size_t)s * slab_stride;
-        if constexpr (X2_GQ8_FAST)
-          st_cs_v4(dp, v);
-        else
-          *(uint4*)dp = v;
+        for (int half = 0; half < 2; ++half) {
+          uint4 v[5];
+#pragma unroll
+          for (int k = 0; k < 5; ++k) {
+            const int s = (half * 5 + k) * 4 + w4;
+            v[k] = __ldg((const uint4*)(qrow + (size_t)s * 128));
+          }
+#pragma unroll
+          for (int k = 0; k < 5; ++k) {
+            const int s = (half * 5 + k) * 4 + w4;
+            if constexpr (X2_GQ8_CS == 1) st_cs_v4(dbase + (size_t)s * slab_stride, v[k]);
+            else if constexpr (X2_GQ8_CS == 0) *(uint4*)(dbase + (size_t)s * slab_stride) = v[k];
+            else {
+              if (S <= 4096) *(uint4*)(dbase + (size_t)s * slab_stride) = v[k];
+              else st_cs_v4(dbase + (size_t)s * slab_stride, v[k]);
+            }
+          }
+        }
+      } else {
+#pragma unroll
+        for (int sl = 0; sl < 40; sl += 4) {
+          const int s = sl + w4;
+          const uint4 v = __ldg((const uint4*)(qrow + (size_t)s * 128));
+          *(uint4*)(dbase + (size_t)s * slab_stride) = v;
+        }
       }
     } else {
       const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
@@ -2081,7 +2104,7 @@ void gather_q8(torch::Tensor ecs, torch::Tensor counts, torch::Tensor img8, int6
   const int64_t soff = qoff + (((T * D) + 127) & ~127LL);
   char* qtok = (char*)img8.data_ptr() + qoff;
   float* stok = (float*)((char*)img8.data_ptr() + soff);
-  k_gather_q8<<<grid > 0 ? (int)grid : 2 * sms, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  k_gather_q8<<<grid > 0 ? (int)grid : 4 * sms, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       qtok, stok, (EC*)ecs.data_ptr(), counts.data_ptr<int>(), (char*)img8.data_ptr());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

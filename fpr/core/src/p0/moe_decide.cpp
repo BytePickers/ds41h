@@ -17,7 +17,7 @@ int32_t moe_decide(const MoeSnap& m, const MoeBucket& b, int64_t vcount, int64_t
   }
   if (!m.fork_ok || m.dump_moe || b.rs_lb128) return MOE_PY;
   const int64_t Tall = (int64_t)m.W * b.R;
-  if (Tall <= 1365 && m.moe_v4 && m.v4_mixed) return MOE_FORK_V4;
+  if (Tall <= 2048 && m.moe_v4 && m.v4_mixed) return MOE_FORK_V4;
   return MOE_FORK_RAW;
 }
 

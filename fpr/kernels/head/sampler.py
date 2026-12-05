@@ -484,6 +484,72 @@ def _resample_kernel(out_ptr, part_ptr, counts_ptr, tau_ptr, g1_ptr, logits_ptr,
 
 
 @triton.jit
+def _resample_rows_kernel(out_ptr, tau_ptr, g1_ptr, logits_ptr, logits_stride, cache_ptr, cache_stride_0,
+                          cache_stride_1, vp_logit_ptr, vp_lse_ptr, vp_stride, draft_ptr, num_logits, row_req_ptr,
+                          row_local_ptr, pos_ptr, temp_ptr, seeds_ptr, bm_ptr, bm_stride, local_vocab, vocab_start,
+                          BLOCK: tl.constexpr, NB: tl.constexpr, TP: tl.constexpr, S: tl.constexpr, WS: tl.constexpr,
+                          HAS_MASK: tl.constexpr):
+    # 1 CTA per request (high concurrency): bit-identical to _resample_kernel without NB-way atomics / v_part.
+    r = tl.program_id(0).to(tl.int64)
+    row = tl.load(tau_ptr + r).to(tl.int64)
+    req = tl.load(row_req_ptr + row).to(tl.int64)
+    temp = tl.load(temp_ptr + req).to(tl.float32)
+    o = out_ptr + r * WS
+    if temp == 0.0:
+        tl.store(o + 1, float("-inf"))
+        tl.store(o + 2, vocab_start * 1.0)
+        return
+    seed = tl.load(seeds_ptr + req)
+    pos = tl.load(pos_ptr + row)
+    step = tl.load(row_local_ptr + row).to(tl.int64)
+    start = row - step
+    has_next = row + 1 < num_logits
+    next_pos = tl.load(row_local_ptr + row + 1, mask=has_next, other=0)
+    not_bonus = has_next & (next_pos != 0)
+    rejected = tl.load(draft_ptr + row + 1, mask=has_next, other=-1)
+    use_draft = not_bonus & (rejected >= 0)
+    log_p = 0.0
+    lse = 0.0
+    d_lse = 0.0
+    if use_draft:
+        lanes = tl.arange(0, S)
+        terms, _, _ = _ratio_terms(g1_ptr, num_logits, vp_logit_ptr, vp_lse_ptr, vp_stride, req, start, step, temp,
+                                   TP, S, WS)
+        drafted = tl.load(draft_ptr + start + lanes + 1, mask=lanes < step, other=-1)
+        for s in tl.static_range(S):
+            take = (s < step) & (_pick(drafted, lanes, s) >= 0)
+            log_p = tl.where(take, tl.minimum(log_p + _pick(terms, lanes, s), 0.0), log_p)
+        stats = g1_ptr + (tl.arange(0, TP) * num_logits + row) * WS
+        lse = _logsumexp(tl.load(stats), tl.load(stats + 1))
+        d_lse = tl.load(vp_lse_ptr + req * vp_stride + step)
+    blocks = tl.arange(0, NB)
+    vals = tl.full((NB,), float("-inf"), tl.float32)
+    toks = tl.zeros((NB,), tl.float32)
+    for b in tl.static_range(NB):
+        offs = b * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < local_vocab
+        ok = _allowed(bm_ptr, bm_stride, row, vocab_start + offs, mask, HAS_MASK)
+        x = tl.load(logits_ptr + row * logits_stride + offs, mask=mask, other=float("-inf")).to(tl.float32)
+        x = _div_t(tl.where(ok, x, float("-inf")), temp)
+        if use_draft:
+            t_lp = x - lse
+            d_lp = _div_t(tl.load(cache_ptr + req * cache_stride_0 + step * cache_stride_1 + offs, mask=mask,
+                                  other=float("-inf")).to(tl.float32), temp) - d_lse
+            shifted = t_lp + log_p
+            ratio = tl.exp(d_lp - shifted)
+            residual = tl.where(mask & (ratio < 1.0), shifted + tldevice.log1p(-ratio), float("-inf")).to(tl.float32)
+        else:
+            residual = x
+        v, i = gumbel_noised_argmax(residual, vocab_start + offs, mask, seed, pos, temp,
+                                    IS_DRAFTING=False, USE_FP64=False, APPLY_TEMPERATURE=False)
+        vals = tl.where(blocks == b, v, vals)
+        toks = tl.where(blocks == b, (vocab_start + b * BLOCK + i).to(tl.float32), toks)
+    clean = _nan_to_neg_inf(vals)
+    tl.store(o + 1, tl.max(clean, axis=0))
+    tl.store(o + 2, _pick(toks, blocks, tl.argmax(clean, axis=0)))
+
+
+@triton.jit
 def _finish_kernel(sampled_ptr, sampled_stride, num_sampled_ptr, last_ptr, g3_ptr, nreq, idx_ptr, temp_ptr,
                    TP: tl.constexpr, S: tl.constexpr, WS: tl.constexpr):
     r = tl.program_id(0).to(tl.int64)
@@ -698,17 +764,19 @@ def _draft3_kernel(out_ptr, part_ptr, counts_ptr, base_ptr, base_stride, bias_pt
     req = tl.load(idx_ptr + row * idx_stride).to(tl.int64)
     valid = req >= 0
     temp = tl.load(temp_ptr + req, mask=valid, other=0.0).to(tl.float32)
-    tl.store(cache_ptr + req * cache_stride_0 + col * cache_stride_1 + offs, logits.to(cache_ptr.dtype.element_ty),
-             mask=mask & valid)
     # = gumbel_noised_argmax(logits, ids, mask, seed, pos, temp, IS_DRAFTING=True, APPLY_TEMPERATURE=True)
     x = logits
     if temp != 0.0:
+        tl.store(cache_ptr + req * cache_stride_0 + col * cache_stride_1 + offs, logits.to(cache_ptr.dtype.element_ty),
+                 mask=mask & valid)
         x = _div_t(x, temp)
         nz = tl.load(noise_ptr + row * noise_stride + offs, mask=mask, other=0.0)
         x = tl.where(mask, x + nz, float("-inf"))
+        m, s = _block_stats(tl.where(mask, _div_t(logits, temp), float("-inf")))
+    else:
+        m = 0.0
+        s = 1.0
     value, idx = tl.max(x, axis=0, return_indices=True)
-    t = tl.where(temp > 0.0, temp, 1.0)
-    m, s = _block_stats(tl.where(mask, _div_t(logits, t), float("-inf")))
     p = part_ptr + (row * NB + b) * 5
     tl.store(p, value)
     tl.store(p + 1, (vocab_start + b * BLOCK + idx).to(tl.float32))
@@ -729,6 +797,60 @@ def _draft3_kernel(out_ptr, part_ptr, counts_ptr, base_ptr, base_stride, bias_pt
         tl.store(o + 4, total)
 
 
+@triton.jit
+def _draft3_rows_kernel(out_ptr, base_ptr, base_stride, bias_ptr, bias_stride, noise_ptr, noise_stride,
+                        cache_ptr, cache_stride_0, cache_stride_1, col, idx_ptr, idx_stride, temp_ptr, local_vocab,
+                        vocab_start, BLOCK: tl.constexpr, NB: tl.constexpr, WS: tl.constexpr):
+    # 1 CTA per row (high concurrency): same per-block partials and final merge as _draft3_kernel (bit-exact),
+    # without NB-way atomic reduction or d_part global round trips.
+    row = tl.program_id(0).to(tl.int64)
+    req = tl.load(idx_ptr + row * idx_stride).to(tl.int64)
+    valid = req >= 0
+    temp = tl.load(temp_ptr + req, mask=valid, other=0.0).to(tl.float32)
+    lanes = tl.arange(0, BLOCK)
+    blocks = tl.arange(0, NB)
+    vals = tl.full((NB,), float("-inf"), tl.float32)
+    toks = tl.zeros((NB,), tl.float32)
+    lgs = tl.full((NB,), float("-inf"), tl.float32)
+    ms = tl.full((NB,), float("-inf"), tl.float32)
+    ss = tl.zeros((NB,), tl.float32)
+    for b in tl.static_range(NB):
+        offs = b * BLOCK + lanes
+        mask = offs < local_vocab
+        base = tl.load(base_ptr + row * base_stride + offs, mask=mask, other=float("-inf")).to(tl.float32)
+        bias = tl.load(bias_ptr + row * bias_stride + offs, mask=mask, other=0.0).to(tl.float32)
+        logits = (base + bias).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        logits = tl.where(mask, logits, float("-inf"))
+        x = logits
+        if temp != 0.0:
+            tl.store(cache_ptr + req * cache_stride_0 + col * cache_stride_1 + offs,
+                     logits.to(cache_ptr.dtype.element_ty), mask=mask & valid)
+            x = _div_t(x, temp)
+            nz = tl.load(noise_ptr + row * noise_stride + offs, mask=mask, other=0.0)
+            x = tl.where(mask, x + nz, float("-inf"))
+            m, s = _block_stats(tl.where(mask, _div_t(logits, temp), float("-inf")))
+        else:
+            m = 0.0
+            s = 1.0
+        v, idx = tl.max(x, axis=0, return_indices=True)
+        vals = tl.where(blocks == b, v, vals)
+        toks = tl.where(blocks == b, (vocab_start + b * BLOCK + idx).to(tl.float32), toks)
+        lgs = tl.where(blocks == b, _pick(logits, lanes, idx), lgs)
+        ms = tl.where(blocks == b, m, ms)
+        ss = tl.where(blocks == b, s, ss)
+    win = tl.argmax(vals, axis=0)
+    o = out_ptr + row * WS
+    tl.store(o, tl.max(vals, axis=0))
+    tl.store(o + 1, _pick(toks, blocks, win))
+    tl.store(o + 2, _pick(lgs, blocks, win))
+    if temp != 0.0:
+        top, total = _merge(ms, ss)
+    else:
+        top, total = 0.0, 1.0
+    tl.store(o + 3, top)
+    tl.store(o + 4, total)
+
+
 def draft_noise(st: "RankSampler", noise: torch.Tensor, m: "DraftMeta", block: int = 2048) -> None:
     """noise [k, >= n, local] fp32: the Gumbel noise of every draft slot (side stream, after the verification)."""
     n, k = m.num_reqs, st.n_spec
@@ -746,10 +868,16 @@ def draft3_local(st: "RankSampler", base: torch.Tensor, emb: torch.Tensor, idx: 
     if not bias_ready:
         torch.mm(emb, st.w2.t(), out=bias)
     nb = triton.next_power_of_2(triton.cdiv(st.local, block))
-    _draft3_kernel[(rows, nb)](
-        st.d_out, st.d_part, st.d_counts, base, base.stride(0), bias, bias.stride(0), noise, noise.stride(0), st.cache,
-        st.cache.stride(0), st.cache.stride(1), col, idx, idx.stride(0), st.temp, st.local, st.start, BLOCK=block, NB=nb,
-        WS=WS_D, num_warps=4)
+    if rows >= 96:
+        _draft3_rows_kernel[(rows,)](
+            st.d_out, base, base.stride(0), bias, bias.stride(0), noise, noise.stride(0), st.cache,
+            st.cache.stride(0), st.cache.stride(1), col, idx, idx.stride(0), st.temp, st.local, st.start, BLOCK=block,
+            NB=nb, WS=WS_D, num_warps=8)
+    else:
+        _draft3_kernel[(rows, nb)](
+            st.d_out, st.d_part, st.d_counts, base, base.stride(0), bias, bias.stride(0), noise, noise.stride(0),
+            st.cache, st.cache.stride(0), st.cache.stride(1), col, idx, idx.stride(0), st.temp, st.local, st.start,
+            BLOCK=block, NB=nb, WS=WS_D, num_warps=4)
     return st.d_out[:rows]
 
 
@@ -1017,12 +1145,20 @@ def verify2_decide(st: RankSampler, g1: torch.Tensor, g2: torch.Tensor, m: Verif
 def verify2_resample(st: RankSampler, logits: torch.Tensor, g1: torch.Tensor, m: VerifyMeta) -> torch.Tensor:
     T, n = logits.shape[0], m.num_reqs
     bm = m.bitmask
-    _resample_kernel[(n, st.vblocks)](
-        st.out3, st.v_part, st.v_counts, st.tau, g1, logits, logits.stride(0), st.cache, st.cache.stride(0),
-        st.cache.stride(1), st.token_logit, st.lse, st.lse.stride(0), m.draft_sampled, T, m.row_req, m.row_local, m.pos,
-        st.temp, st.seeds, bm if bm is not None else st.stats, bm.stride(0) if bm is not None else 0, st.local, st.start,
-        BLOCK=VERIFY_BLOCK, NB=st.vblocks, TP=st.ranks, S=triton.next_power_of_2(st.n_spec + 1), WS=WS_V,
-        HAS_MASK=bm is not None, num_warps=8)
+    if n >= 96:
+        _resample_rows_kernel[(n,)](
+            st.out3, st.tau, g1, logits, logits.stride(0), st.cache, st.cache.stride(0), st.cache.stride(1),
+            st.token_logit, st.lse, st.lse.stride(0), m.draft_sampled, T, m.row_req, m.row_local, m.pos, st.temp,
+            st.seeds, bm if bm is not None else st.stats, bm.stride(0) if bm is not None else 0, st.local, st.start,
+            BLOCK=VERIFY_BLOCK, NB=st.vblocks, TP=st.ranks, S=triton.next_power_of_2(st.n_spec + 1), WS=WS_V,
+            HAS_MASK=bm is not None, num_warps=8)
+    else:
+        _resample_kernel[(n, st.vblocks)](
+            st.out3, st.v_part, st.v_counts, st.tau, g1, logits, logits.stride(0), st.cache, st.cache.stride(0),
+            st.cache.stride(1), st.token_logit, st.lse, st.lse.stride(0), m.draft_sampled, T, m.row_req, m.row_local,
+            m.pos, st.temp, st.seeds, bm if bm is not None else st.stats, bm.stride(0) if bm is not None else 0,
+            st.local, st.start, BLOCK=VERIFY_BLOCK, NB=st.vblocks, TP=st.ranks, S=triton.next_power_of_2(st.n_spec + 1),
+            WS=WS_V, HAS_MASK=bm is not None, num_warps=8)
     return st.out3[:n]
 
 

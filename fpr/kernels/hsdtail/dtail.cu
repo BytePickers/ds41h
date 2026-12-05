@@ -99,8 +99,9 @@ __device__ __forceinline__ void grid_barrier(unsigned long long* bar, unsigned l
     atomicAdd(bar, 1ull);
     unsigned long long v;
     do {
-      asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(bar) : "memory");
+      asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(bar) : "memory");
     } while (v < target);
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
   }
   __syncthreads();
 }
@@ -154,6 +155,13 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   __syncthreads();
+  // R11: overlap w2 TMA load (16.8 MB) with Phase 0 & Phase 1 (sw2 is disjoint from sa/sbase in SMEM!)
+  if (A.markov && k > 1 && tid == 0) {
+    const char* p = (const char*)(A.w2 + (size_t)v0 * RW);
+    const unsigned bytes = (unsigned)nv * RW * 2;
+    mb_expect(&w2bar, bytes);
+    for (unsigned o = 0; o < bytes; o += 16384) bulk_g2s((char*)sw2 + o, p + o, min(16384u, bytes - o), &w2bar);
+  }
   if (A.xq != nullptr) {   // ---- phase 0': the rows quantized by head.py's _rowq_kernel (same bits as DraftHead e4m3)
     for (int e = tid * 16; e < MAXR * K; e += THR * 16) {
       const int r = e / K, kk = e % K;
@@ -262,7 +270,7 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
               const int v = tile * 8 + 2 * t + e;
               const float y = bfr(acc[2 * h + e] * sxs[row] * A.ws[v]);
               sbase[row * MAXV + vl + e] = y;
-              if (A.base_out) A.base_out[(size_t)row * A.loc + v] = __float2bfloat16_rn(y);
+              if (!A.markov && A.base_out) A.base_out[(size_t)row * A.loc + v] = __float2bfloat16_rn(y);
             }
           }
         }
@@ -282,13 +290,6 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
   }
   STAMP(2);
   if (!A.markov) return;
-  // this CTA's w2 rows into SMEM now (after the head's stream; Markov step 0 does not read them)
-  if (k > 1 && tid == 0) {
-    const char* p = (const char*)(A.w2 + (size_t)v0 * RW);
-    const unsigned bytes = (unsigned)nv * RW * 2;
-    mb_expect(&w2bar, bytes);
-    for (unsigned o = 0; o < bytes; o += 16384) bulk_g2s((char*)sw2 + o, p + o, min(16384u, bytes - o), &w2bar);
-  }
   // per request q: the request-state index and temperature of every Markov slot, once (no dependent global loads per q)
   __shared__ int s_req[MAXS][MAXQ];
   __shared__ float s_tmp[MAXS][MAXQ];
@@ -312,40 +313,69 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
     } else {
       // bias[q][v] = bf16(emb_q . w2[v]): warp w takes vocab rows w, w + NW, ...; lane l holds elements 8 l .. 8 l + 7
       // (one coalesced 16-B load per row per lane), 8 rows' loads in flight, warp-shuffle sums
-      float ev[MAXQ][8];
-#pragma unroll
-      for (int q = 0; q < MAXQ; ++q)
-#pragma unroll
-        for (int j = 0; j < 8; ++j) ev[q][j] = q < n ? semb[q * RW + 8 * lane + j] : 0.f;
       if (i == 1) mb_wait(&w2bar, 0);   // the w2 rows landed (once per launch)
       constexpr int BR = 8;
-      for (int vb = warp; vb < nv; vb += NW * BR) {
-        uint4 u[BR];
+      if (n == 1) {
+        float ev0[8];
 #pragma unroll
-        for (int x = 0; x < BR; ++x) {
-          const int vl = vb + NW * x;
-          u[x] = vl < nv ? *(const uint4*)(sw2 + (size_t)vl * RW + 8 * lane) : make_uint4(0, 0, 0, 0);
-        }
+        for (int j = 0; j < 8; ++j) ev0[j] = semb[8 * lane + j];
+        for (int vb = warp; vb < nv; vb += NW * BR) {
+          uint4 u[BR];
 #pragma unroll
-        for (int x = 0; x < BR; ++x) {
-          const int vl = vb + NW * x;
-          const __nv_bfloat162* h = (const __nv_bfloat162*)&u[x];
-          float acc[MAXQ];
+          for (int x = 0; x < BR; ++x) {
+            const int vl = vb + NW * x;
+            u[x] = vl < nv ? *(const uint4*)(sw2 + (size_t)vl * RW + 8 * lane) : make_uint4(0, 0, 0, 0);
+          }
 #pragma unroll
-          for (int q = 0; q < MAXQ; ++q) {
-            acc[q] = 0.f;
+          for (int x = 0; x < BR; ++x) {
+            const int vl = vb + NW * x;
+            const __nv_bfloat162* h = (const __nv_bfloat162*)&u[x];
+            float acc = 0.f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const float2 f = __bfloat1622float2(h[j]);
-              acc[q] = fmaf(ev[q][2 * j], f.x, acc[q]);
-              acc[q] = fmaf(ev[q][2 * j + 1], f.y, acc[q]);
+              acc = fmaf(ev0[2 * j], f.x, acc);
+              acc = fmaf(ev0[2 * j + 1], f.y, acc);
             }
 #pragma unroll
-            for (int o = 16; o; o >>= 1) acc[q] += __shfl_xor_sync(0xffffffffu, acc[q], o);
+            for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (lane == 0 && vl < nv) sbias[vl] = bfr(acc);
           }
-          if (lane == 0 && vl < nv) {
+        }
+      } else {
+        float ev[MAXQ][8];
 #pragma unroll
-            for (int q = 0; q < MAXQ; ++q) sbias[q * MAXV + vl] = bfr(acc[q]);
+        for (int q = 0; q < MAXQ; ++q)
+#pragma unroll
+          for (int j = 0; j < 8; ++j) ev[q][j] = q < n ? semb[q * RW + 8 * lane + j] : 0.f;
+        for (int vb = warp; vb < nv; vb += NW * BR) {
+          uint4 u[BR];
+#pragma unroll
+          for (int x = 0; x < BR; ++x) {
+            const int vl = vb + NW * x;
+            u[x] = vl < nv ? *(const uint4*)(sw2 + (size_t)vl * RW + 8 * lane) : make_uint4(0, 0, 0, 0);
+          }
+#pragma unroll
+          for (int x = 0; x < BR; ++x) {
+            const int vl = vb + NW * x;
+            const __nv_bfloat162* h = (const __nv_bfloat162*)&u[x];
+            float acc[MAXQ];
+#pragma unroll
+            for (int q = 0; q < MAXQ; ++q) {
+              acc[q] = 0.f;
+#pragma unroll
+              for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(h[j]);
+                acc[q] = fmaf(ev[q][2 * j], f.x, acc[q]);
+                acc[q] = fmaf(ev[q][2 * j + 1], f.y, acc[q]);
+              }
+#pragma unroll
+              for (int o = 16; o; o >>= 1) acc[q] += __shfl_xor_sync(0xffffffffu, acc[q], o);
+            }
+            if (lane == 0 && vl < nv) {
+#pragma unroll
+              for (int q = 0; q < MAXQ; ++q) sbias[q * MAXV + vl] = bfr(acc[q]);
+            }
           }
         }
       }
@@ -354,6 +384,7 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
       for (int q = 0; q < MAXQ; ++q) bias[q] = own ? sbias[q * MAXV + tid] : 0.f;
     }
     // logits, cache, noised value, stats (per q); warp then CTA reductions
+    float xs_q[MAXQ];
 #pragma unroll
     for (int q = 0; q < MAXQ; ++q) {
       if (q >= n) break;
@@ -364,7 +395,7 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
       int tok = 0x7fffffff;
       if (own) {
         lg = bfr(sbase[(q * k + i) * MAXV + tid] + bias[q]);
-        if (req >= 0) A.cache[(size_t)req * A.c_s0 + (size_t)i * A.c_s1 + v] = __float2bfloat16_rn(lg);
+        if (req >= 0 && temp != 0.f) A.cache[(size_t)req * A.c_s0 + (size_t)i * A.c_s1 + v] = __float2bfloat16_rn(lg);
         float x = lg;
         if (temp != 0.f) {
           if (temp != 1.f) x = x / temp;
@@ -372,8 +403,9 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
         }
         val = x;
         tok = A.vstart + v;
-        xs_ = tt != 1.f ? lg / tt : lg;
+        xs_ = temp != 0.f ? (tt != 1.f ? lg / tt : lg) : 0.f;
       }
+      xs_q[q] = xs_;
       // argmax (value, token) + the logit at the winner; max of logits / T
       float bv = val, bl = lg, bm = xs_;
       int bt = tok;
@@ -391,14 +423,16 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
 #pragma unroll
     for (int q = 0; q < MAXQ; ++q) {
       if (q >= n) break;
+      const float temp = s_tmp[i][q];
+      if (temp == 0.f) {
+        if (lane == 0) { s_m[warp][q] = 0.f; s_s[warp][q] = warp == 0 ? 1.f : 0.f; }
+        continue;
+      }
       float m = -INFINITY;
       for (int w = 0; w < NW; ++w) m = fmaxf(m, s_m[w][q]);
       float e = 0.f;
       if (own && m > -INFINITY) {
-        const float temp = s_tmp[i][q];
-        const float tt = temp > 0.f ? temp : 1.f;
-        const float lg = bfr(sbase[(q * k + i) * MAXV + tid] + bias[q]);
-        e = expf((tt != 1.f ? lg / tt : lg) - m);
+        e = expf(xs_q[q] - m);
       }
 #pragma unroll
       for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
@@ -418,7 +452,24 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
       p[0] = bv; p[1] = __int_as_float(bt); p[2] = bl; p[3] = m; p[4] = m > -INFINITY ? s : 0.f;
     }
     STAMP(3 + 4 * i);
-    grid_barrier(A.bar, bbase + (unsigned long long)((i + 1) * G));
+    // R11: asymmetric grid barrier -- every CTA publishes A.part + increments A.bar, but ONLY merger CTAs (c < n)
+    // wait on A.bar; CTAs c >= n go straight to polling xcur (xcur arrival proves merger CTAs finished reading A.part).
+    {
+      const unsigned long long target = bbase + (unsigned long long)((i + 1) * G);
+      __syncthreads();
+      if (tid == 0) {
+        __threadfence();
+        atomicAdd(A.bar, 1ull);
+        if (c < n) {
+          unsigned long long vv;
+          do {
+            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(vv) : "l"(A.bar) : "memory");
+          } while (vv < target);
+          asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        }
+      }
+      if (c < n) __syncthreads();
+    }
     STAMP(4 + 4 * i);
     // CTA q merges the G partials of request q -> its rank's 5 words to every rank
     if (c < n) {
@@ -474,7 +525,7 @@ __global__ void __launch_bounds__(THR, 1) k_dtail(Args A) {
             if (xs[((size_t)q * 4 + s2) * NWRD + w] == SENT) ok = false;
           }
         }
-        if (!__all_sync(0xffffffffu, ok)) __nanosleep(40); else break;
+        if (!__all_sync(0xffffffffu, ok)) __nanosleep(16); else break;
       } while (true);
       STAMP(5 + 4 * i);
       if (lane < n) {

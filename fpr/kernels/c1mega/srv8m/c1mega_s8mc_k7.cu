@@ -2,14 +2,19 @@
 // (THR=320, STAGE=20480, 4608B SW64 himg, 0 F2FP/HMUL2 in routed+shared GEMM1/GEMM2), AK=64 1-pass attention + CML + uearly.
 #define C1M_NRM 8
 #define C1M_QGMMA
-#define C1M_REGCAP_THREADS 320
+#define C1M_SPIN_RLX
+#define C1M_ARP
+#define C1M_WGREG
+#define C1M_WGREG_C 208
+#define C1M_WGREG_P 88
 #define C1M_AK 64
+#define C1M_NSF 5
 #define C1M_NOTIM
 #define C1M_ONE_BODY
 #define C1IDX_MMA
 #define X2T_NGRAB 132
-#define X2Y_B 1
-#define X2T_TAILK 56
+#define X2Y_B 0
+#define X2T_TAILK 0
 #define C1M_CML
 #define C1M_UNIT_EARLY
 #define C1S_CLS 2
@@ -20,6 +25,8 @@
 #define C1M_HOOKS "c1hooks_ix.inc"
 #define C1M_ONLY_FULL
 #define C1M_DEP_B16 113   // (1 wqkv | 16 qb8 | 32 woa8 | 64 wob8; sh = FP8!)
+#define C1M_WQKV_F8BF     // R11: stream FP8 wqkv (-367 MB/step) x natural bf16 A2 img (keeps C1IDX_X1IMG intact!)
+#define C1M_NO_FOUT       // R11: skip unread a.fout global stores in F_img (-3.2 MB/step)
 #define C1M_MOE_DEFS "c1moe_qgmma_fn.cuh"
 #define C1M_MOE_PRODUCE "c1moe_qgmma_produce.inc"
 #define C1M_MOE_CONSUME "c1moe_qgmma_consume.inc"
@@ -34,7 +41,7 @@
 #define C1M_STF
 #define C1M_LBM
 #define C1IDX_NO_V14
-#define C1IDX_X1IMG
+#define C1IDX_X1EARLY
 #define C1IDX_ARRM
 #define C1M_DENSE_A3 "c1dense_a3_l.inc"
 #define C1M_DENSE_F1 "c1dense_f1_l8.inc"

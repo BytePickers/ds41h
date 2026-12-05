@@ -212,7 +212,7 @@ def main() -> int:
         kw = _kv_dict(kw_env)
         if kw:
             wcfg = dataclasses.replace(wcfg, engine_kw=dict(wcfg.engine_kw or {}, **kw))
-        worker_obj = W.Worker(wcfg, geom, "engine", max_rows=320, log=lambda *a: print("[worker]", *a, flush=True))
+        worker_obj = W.Worker(wcfg, geom, "engine", max_rows=512, log=lambda *a: print("[worker]", *a, flush=True))
         geom = worker_obj.geom
         eng = worker_obj.backend
         num_gpu_blocks = int(geom.pools()[0].num_pages)

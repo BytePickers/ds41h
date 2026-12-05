@@ -8,6 +8,8 @@
 // srv8m's levers kept: (a) C1M_UNIT_EARLY, (c) C1M_CML, cluster-2 og multicast, x2r56 / x2t experts,
 // the a2r H chain (C1S_RTS2 RT1T GPF T6W SVC), RTL / RTF / FONE_H / DU / FIMG / RNP / NWP / OWNSTG / STF / LBM, FN_FRAG2.
 #define C1M_NE 128
+#define C1M_NOTIM
+#define C1M_SPIN_RLX
 #define C1M_TOPK 3
 #define C1M_WIN 131
 #define C1M_TKA 0

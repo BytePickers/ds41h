@@ -162,7 +162,7 @@ class DraftRankT(DR.DraftRank):
         self.mix_ev = ev2
 
     def boundary(self, y, rs, post, comb, lag, fn, sc, bs, nw, xn, pre_o, post_o, comb_o, out, mix=True):
-        if not getattr(self, "mhcf_on", False) or y.shape[0] > 320:
+        if not getattr(self, "mhcf_on", False) or y.shape[0] > 512:
             return super().boundary(y, rs, post, comb, lag, fn, sc, bs, nw, xn, pre_o, post_o, comb_o, out, mix)
         n = y.shape[0]
         self._join_mix()   # the previous boundary's mixes (post / comb / lag here; its fb_mix read part_mhc)
@@ -262,6 +262,18 @@ class DraftRankT(DR.DraftRank):
             torch.mm(b["z"], B["wo_b"].t(), out=b["y"])
 
     def router(self, i):
+        pc = getattr(self, "agf_pc", None)
+        if pc is not None:
+            cur = torch.cuda.current_stream()
+            ev0 = torch.cuda.Event()
+            ev0.record(cur)
+            st = pc.ag_stream[self.rank]
+            with torch.cuda.stream(st):
+                st.wait_event(ev0)
+                pc.x.ag_push_noep(self.b["f"].view(torch.uint8).view(self.Rd, DR.D * 2), self.rank, pc.gf, pc.agf_fl, pc.ncta)
+                ev1 = torch.cuda.Event()
+                ev1.record(st)
+            self._agf_ev = ev1
         rt_ = getattr(self, "_rtag", None)
         if rt_ is not None and self.Rd <= 4:
             H_, r, dsl = rt_
@@ -275,7 +287,17 @@ class DraftRankT(DR.DraftRank):
         return super().router(i)
 
     def boundary_moe(self, post, comb, lag, fn, sc, bs, nw, xn, pre_o, post_o, comb_o, out, mix=True):
-        if not getattr(self, "mhcf_on", False) or self.fold is None or self.Rd > 320:
+        fold_rsl = getattr(self, "fold_rsl", None)
+        if fold_rsl is not None:
+            self.fold_rsl = None
+            b = self.b
+            self._join_mix()
+            _MHCF.frow_rsl(fold_rsl[0], fold_rsl[1], fold_rsl[2], fold_rsl[3], fold_rsl[4], fold_rsl[5], fold_rsl[6],
+                           b["Xm"], post, comb, lag, nw, self.eps, xn, out, b["ptok0"])
+            if mix:
+                self._mixes(xn, self.Rd, fn, sc, bs, pre_o, post_o, comb_o)
+            return
+        if not getattr(self, "mhcf_on", False) or self.fold is None or self.Rd > 512:
             return super().boundary_moe(post, comb, lag, fn, sc, bs, nw, xn, pre_o, post_o, comb_o, out, mix)
         b = self.b
         flag, epoch, sig = self.fold
@@ -609,6 +631,9 @@ class HSDT(HS.HSD):
             d.enable_mhcf(self.rd, True)
         if new and self.sw.get("w8qa"):
             d.enable_w8qa(self.rd, True)
+        dfp8_minr = int(os.environ.get("HSD_DENSE_FP8_MINR", "0") or 0)
+        if new and dfp8_minr > 0 and d.Rd >= dfp8_minr:
+            d.enable_dense_fp8(True)
         return d
 
     def _xg_ok(self, site, inp):
@@ -744,13 +769,14 @@ class HSDT(HS.HSD):
         if evc2 is None and not ctp:
             evc2 = fork_ctx()
         m = self._meta(r)
-        if self.sw["par"]:
+        use_par = self.sw["par"] and T <= 64
+        if use_par:
             self.par[r].stats(st, lg, m)
         else:
             S.verify3_stats(st, lg, m)
         self._mark(r, "stats")
         yield ("ag", "g1", st.stats[:T], [x.g1(T) for x in sts])
-        if self.sw["par"]:
+        if use_par:
             self.par[r].mass(st, lg, st.g1(T), m)
         else:
             S.verify3_mass(st, lg, st.g1(T), m)

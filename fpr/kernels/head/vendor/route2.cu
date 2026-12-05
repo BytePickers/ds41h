@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(F_THREADS) k_fill(const int* __restrict__ rs, 
 // order), so it knows the global picture without a second kernel; CTA b < S also ranks segment b's pairs exactly (one
 // ballot round in each of its first 8 warps + an exclusive scan over those warps) and scatters them; the EC items are
 // split evenly over all CTAs.
-constexpr int ONE_SEG = 256, ONE_MAXS = 32;  // P <= 8192 (T <= 1365)
+constexpr int ONE_SEG = 256, ONE_MAXS = 48;  // P <= 12288 (T <= 2048)
 constexpr int O_RW = ONE_SEG / 32, O_LOADS = ONE_MAXS * ONE_SEG / F_THREADS;  // 8 ranking warps, 16 ids per thread
 __global__ void __launch_bounds__(F_THREADS) k_one(const int* __restrict__ ids, const float* __restrict__ w,
                                                    const float* __restrict__ inv, int P, int S, int mec,
@@ -485,7 +485,7 @@ static int g_pdl = 3;   // bit 0: k_fill with programmatic dependent launch, bit
 static unsigned long long g_attr_mask = 0;
 static int g_fill = 1;  // k_fill CTAs (512 threads) per SM, cap (sweep: 1 >= 2 = 4 > fewer)
 static int g_ipt = 0;   // k_rank pairs per thread; 0 = auto
-static int g_one_max_t = 1365;  // T <= this: single-kernel k_one (<= 1365); 0 = always the two-kernel path
+static int g_one_max_t = 2048;  // T <= this: single-kernel k_one (<= 2048); 0 = always the two-kernel path
 
 int64_t route2_ipt(int64_t T) {  // auto rule: 1 pair per thread up to T = 4096 (G <= 24), then 2
   if (g_ipt) return g_ipt;
@@ -658,7 +658,7 @@ int64_t route2_max_t() { return MAXT; }
 // absolute cap); ipt 0 = auto; one_max_t: T up to which the single-kernel path runs (0..1365)
 void route2_config(int64_t pdl, int64_t fill_ctas_per_sm, int64_t ipt, int64_t one_max_t) {
   TORCH_CHECK(ipt == 0 || ipt == 1 || ipt == 2 || ipt == 4 || ipt == 8 || ipt == 16, "route2_config: ipt");
-  TORCH_CHECK(one_max_t >= 0 && one_max_t * TOPK <= ONE_MAXS * ONE_SEG, "route2_config: one_max_t <= 1365");
+  TORCH_CHECK(one_max_t >= 0 && one_max_t * TOPK <= ONE_MAXS * ONE_SEG, "route2_config: one_max_t <= 2048");
   g_pdl = (int)pdl;
   if (fill_ctas_per_sm != 0) g_fill = (int)fill_ctas_per_sm;  // < 0: absolute k_fill CTA cap
   g_ipt = (int)ipt;

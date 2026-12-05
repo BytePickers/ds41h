@@ -1575,13 +1575,15 @@ void RankScheduler::dyn_k_select(StepPlan& plan) {
     const double e_base = (1.0 - std::pow(p, (double)(k_base + 1))) / (1.0 - p);
     const double e_wide = (1.0 - std::pow(p, (double)(k_wide + 1))) / (1.0 - p);
     const double gain = e_wide / e_base;
-    // Measured step cost ratio k=7 vs k=3: C1 ~1.38 (8.63ms/6.25ms), C2-64 ~1.20, C65-160 ~1.25
-    const double cost_ratio = (S_tot == 1) ? 1.38 : (S_tot <= 64 ? 1.20 : 1.25);
+    // Measured step cost ratio k=7 vs k=3 (R11 calibrated): C1 ~1.12 (7.95ms/7.10ms), C2-64 ~1.20, C65-160 ~1.25, C161-256 ~1.44
+    const double cost_ratio = (S_tot == 1) ? 1.12 : (S_tot <= 64 ? 1.20 : (S_tot <= 160 ? 1.25 : 1.44));
+    const double drop_hyst = (S_tot == 1) ? 0.94 : 0.97;
+    const double rise_hyst = (S_tot == 1) ? 1.04 : 1.03;
     if (dyn_k_dwell_left_ > 0) {
       dyn_k_dwell_left_ -= 1;
       want_wide = dyn_k_wide_;
     } else if (dyn_k_wide_) {
-      if (gain < cost_ratio * 0.97) {
+      if (gain < cost_ratio * drop_hyst) {
         dyn_k_wide_ = false;
         dyn_k_dwell_left_ = dyn_k_dwell;
         dyn_k_narrow_streak_ = 0;
@@ -1589,11 +1591,11 @@ void RankScheduler::dyn_k_select(StepPlan& plan) {
       want_wide = dyn_k_wide_;
     } else {
       dyn_k_narrow_streak_ += 1;
-      if (gain > cost_ratio * 1.03 || dyn_k_narrow_streak_ >= adaptive_k_probe) {
+      if (gain > cost_ratio * rise_hyst || dyn_k_narrow_streak_ >= adaptive_k_probe) {
         dyn_k_wide_ = true;
         dyn_k_dwell_left_ = dyn_k_dwell;
         dyn_k_narrow_streak_ = 0;
-        if (gain <= cost_ratio * 1.03) stat("dyn_k_probe") += 1;
+        if (gain <= cost_ratio * rise_hyst) stat("dyn_k_probe") += 1;
       }
       want_wide = dyn_k_wide_;
     }
@@ -1662,8 +1664,9 @@ std::vector<Rid> RankScheduler::update(const StepPlan& plan, const std::vector<s
         const int64_t m = std::max<int64_t>(1, std::min<int64_t>(k_used, q.last_draft_k));
         const int64_t succ = std::min<int64_t>(std::max<int64_t>(0, a - 1), m);
         const int64_t trials = std::min<int64_t>(succ + 1, m);
-        q.succ_ema = 0.85 * q.succ_ema + (double)succ;
-        q.trial_ema = 0.85 * q.trial_ema + (double)trials;
+        const double decay = (plan.work.size() == 1) ? 0.90 : 0.85;
+        q.succ_ema = decay * q.succ_ema + (double)succ;
+        q.trial_ema = decay * q.trial_ema + (double)trials;
         q.last_draft_k = k_used;
         const double obs_p = (a >= w.n) ? 0.96 : std::min(0.95, std::max(0.0, (double)(a - 1) / (double)k_used));
         q.acc_ema = 0.75 * q.acc_ema + 0.25 * obs_p;

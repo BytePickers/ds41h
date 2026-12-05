@@ -90,10 +90,12 @@ class C1Mega:
         assert self.amode in (1, 2, 3) and set(self.b16) <= {"wqkv", "wo_a", "wo_b", "sh", "sh1", "sh2", "qb8", "woa8", "wob8"}, (amode, b16)
         assert not ({"wo_a", "woa8"} <= set(self.b16) or {"wo_b", "wob8"} <= set(self.b16)), ("wo_a / wo_b: ONE source", self.b16)
         self.X = ext(src, build) if src else ext()
-        # Optional Dual-TU regular-layer module (C1M_REG_SRC): runs non-index/non-Engram layers without c1idx in the TU
-        # (eliminates Hopper ptxas C7510 WGMMA serialization -> true DEPBAR 0x1 QGMMA + optional FP8 wqkv on regular layers).
-        reg_src = os.environ.get("C1M_REG_SRC", "")
-        self.X_reg = ext(reg_src, os.environ.get("C1M_REG_BUILD") or os.environ.get("C1M_BUILD", "build")) if reg_src else None
+        # Optional Dual-TU regular-layer module (C1M_REG_SRC / C1M_WIDE_REG_SRC): runs non-index/non-Engram layers without
+        # c1idx in the TU (eliminates Hopper ptxas C7510 WGMMA serialization & cuts spills -85% + optional FP8 wqkv).
+        reg_src = os.environ.get("C1M_WIDE_REG_SRC", "") if _is_wide else os.environ.get("C1M_REG_SRC", "")
+        reg_build = (os.environ.get("C1M_WIDE_REG_BUILD") or build or os.environ.get("C1M_WIDE_BUILD") or os.environ.get("C1M_BUILD", "build")) if _is_wide else (
+            os.environ.get("C1M_REG_BUILD") or build or os.environ.get("C1M_BUILD", "build"))
+        self.X_reg = ext(reg_src, reg_build) if reg_src else None
         # the build's row maximum (C1M_NRM; k = 5: 6, k = 7: 8) and counter count: the scratch is sized by them
         self.NRM = int(getattr(self.X, "nrm", lambda: NRM)())
         self.nr = self.NRM
@@ -327,24 +329,49 @@ class C1Mega:
         eng = self.eng
         oa8, ob8 = "woa8" in self.b16, "wob8" in self.b16
         oa16, ob16 = "wo_a" in self.b16, "wo_b" in self.b16
+        need_fp8_wqkv = bool(self.X_reg is not None and not self._reg_qa16 and self.reg_layers)
+        rd = None
+        wqkv_cache = {}
+        if need_fp8_wqkv:
+            from ds41h.ref.weights import default_reader
+            rd = default_reader(eng.cfg.model)
+            for L in sorted(self.reg_layers):
+                g_ = lambda n: rd.get(f"layers.{L}.{n}")  # noqa: E731
+                u8 = lambda n: g_(n).view(torch.uint8)    # noqa: E731
+                wqkv_cache[L] = (
+                    torch.cat([u8("attn.wq_a.weight"), u8("attn.wkv.weight")], 0),
+                    torch.cat([u8("attn.wq_a.scale"), u8("attn.wkv.scale")], 0),
+                )
         for (r, L), (wt, fw, _tm, b16t, sht, qbv, wo8) in other._w.items():
             dev = eng.devs[r]
+            is_reg = L in self.reg_layers
+            X_L = self.X_reg if is_reg else self.X
             with torch.cuda.device(dev):
                 e16 = torch.zeros(0, dtype=torch.bfloat16, device=dev)
-                woq_on = (oa16 or ob16) and (self.woq or b16t[1].numel() or b16t[2].numel())
-                b16m = (b16t[0], e16, e16) if woq_on else b16t
-                tmc = self.X.maps3(wt[0], wt[2], fw[4], fw[8] if qbv is None else qbv, wt[10], wt[14], wt[15], wt[4], fw[0], *b16m, *sht)
+                fw_use = fw
+                b16t_use = b16t
+                if is_reg and not self._reg_qa16 and fw[4].numel() == 0:
+                    wqkv_d = wqkv_cache[L][0].to(dev).contiguous()
+                    wqkvs_d = wqkv_cache[L][1].to(dev).contiguous()
+                    fw_use = list(fw)
+                    fw_use[4], fw_use[5] = wqkv_d, wqkvs_d
+                    b16t_use = (e16, b16t[1], b16t[2])
+                    self.added[r] += wqkv_d.numel() + wqkvs_d.numel()
+                woq_on = (oa16 or ob16) and (self.woq or b16t_use[1].numel() or b16t_use[2].numel())
+                b16m = (b16t_use[0], e16, e16) if woq_on else b16t_use
+                tmc = X_L.maps3(wt[0], wt[2], fw_use[4], fw_use[8] if qbv is None else qbv, wt[10], wt[14], wt[15], wt[4], fw_use[0], *b16m, *sht)
                 if woq_on:
-                    self.X.map_woq(tmc, b16t[1], b16t[2], r)
+                    X_L.map_woq(tmc, b16t_use[1], b16t_use[2], r)
                 if oa8 or ob8:
-                    self.X.map_wo8(tmc, wo8[0], wo8[1])
+                    X_L.map_wo8(tmc, wo8[0], wo8[1])
                 if self.lam & 8:
-                    self.X.map_gate16(tmc, wt[8])
+                    X_L.map_gate16(tmc, wt[8])
                 tm = tmc.to(dev)
-            self._w[(r, L)] = (wt, fw, tm, b16t, sht, qbv, wo8)
+            self._w[(r, L)] = (wt, fw_use, tm, b16t_use, sht, qbv, wo8)
         for d in eng.devs:
             torch.cuda.synchronize(d)
-        self.log(f"c1mega wide (NRM={self.NRM}): shared GPU weights from NRM={other.NRM}, rebuilt {len(self._w)} TMA map sets")
+        self.log(f"c1mega wide (NRM={self.NRM}): shared GPU weights from NRM={other.NRM}, rebuilt {len(self._w)} TMA map sets"
+                 f"{f' (+{self.added[0] / 1e6:.1f} MB FP8 wqkv for {len(self.reg_layers)} reg layers)' if self.added[0] else ''}")
 
     def _a8c_woa(self, L, r, AW, woa, woa_s, dev):
         """16r + 15 ([64][32] per layer: one scale per 128 rows x 128 K) as uint8 [16][128] for the stages'
@@ -430,15 +457,20 @@ class C1Mega:
         self._bufs = bufs
         if os.environ.get("C1M_PROF_LAYER", "") and not getattr(self, "_prof_started", False):
             self._prof_started = True
-            import threading, time
+            import sys, threading, time
+            def _plog(msg):
+                sys.stderr.write(msg + "\n")
+                sys.stderr.flush()
             def _prof_loop():
                 seq = [(0, "start"), (14, "A1_bd"), (15, "A2_img"), (16, "A3_wqkv"), (24, "A4_qa_qb"), (17, "A5_qb_ue"),
                        (25, "A6_attn"), (19, "A6_comb"), (26, "og_img"), (1, "F1_woa"), (2, "z_wait"), (3, "F2_wob"),
-                       (4, "AR1"), (5, "G_bd"), (7, "F_img"), (23, "router"), (8, "top6"), (11, "MoE_12"), (12, "MoE_end"), (13, "comb_AR2")]
+                       (4, "AR1"), (5, "G_bd"), (7, "F_img"), (23, "router"), (10, "top6"), (11, "MoE_12"), (12, "MoE_end"), (13, "comb_AR2")]
                 last_t0 = 0
                 for _ in range(180):
                     time.sleep(2.0)
                     try:
+                        if self._bufs is None or self._bufs[0]["tim"].numel() == 0:
+                            continue
                         t = self._bufs[0]["tim"].view(132, 4, 48).cpu().numpy()
                         t0 = int(t[0, 0, 0])
                         t13 = int(t[0, 0, 13])
@@ -455,7 +487,6 @@ class C1Mega:
                             tot = (int(t[:128, 0, 13].max()) - t0) / 1e3
                             dw = int(t[:128, 1, 13].max()) / 1e3
                             sw = int(t[:128, 2, 13].max()) / 1e3
-                            # Per-class MoE_12 (8->11) & dw/sw deltas
                             mA = (t[:56, 0, 11] - t[:56, 0, 8]) / 1e3
                             mB = (t[56:128, 0, 11] - t[56:128, 0, 8]) / 1e3
                             mS = (t[128:132, 0, 11] - t[128:132, 0, 8]) / 1e3
@@ -463,17 +494,16 @@ class C1Mega:
                             dwB = (t[56:128, 1, 11] - t[56:128, 1, 8]) / 1e3
                             swA = (t[:56, 2, 11] - t[:56, 2, 8]) / 1e3
                             swB = (t[56:128, 2, 11] - t[56:128, 2, 8]) / 1e3
-                            self.log(f"C1M_PROF L={self.tim_layer} tot={tot:.1f}us (dw={dw:.1f} sw={sw:.1f}) | " + " ".join(parts))
-                            self.log(f"C1M_MOE  A(0..55): {mA.min():.1f}/{mA.mean():.1f}/{mA.max():.1f}us (dw={dwA.mean():.1f} sw={swA.mean():.1f}) | "
-                                     f"B(56..127): {mB.min():.1f}/{mB.mean():.1f}/{mB.max():.1f}us (dw={dwB.mean():.1f} sw={swB.mean():.1f}) | "
-                                     f"S(128..131): {mS.min():.1f}/{mS.max():.1f}us")
+                            _plog(f"C1M_PROF(NRM={self.NRM}) L={self.tim_layer} tot={tot:.1f}us (dw={dw:.1f} sw={sw:.1f}) | " + " ".join(parts))
+                            _plog(f"C1M_MOE  A(0..55): {mA.min():.1f}/{mA.mean():.1f}/{mA.max():.1f}us (dw={dwA.mean():.1f} sw={swA.mean():.1f}) | "
+                                  f"B(56..127): {mB.min():.1f}/{mB.mean():.1f}/{mB.max():.1f}us (dw={dwB.mean():.1f} sw={swB.mean():.1f}) | "
+                                  f"S(128..131): {mS.min():.1f}/{mS.max():.1f}us")
                             if int(t[0, 0, 37]) > 0:
                                 clk_ghz = float(t[0, 3, 11] - t[0, 3, 8]) / max(1.0, float(t[0, 0, 11] - t[0, 0, 8]))
                                 for ci in (0, 56):
-                                    self.log(f"C1M_QG   c={ci:2d} nexp={int(t[ci,0,37])} ng1={int(t[ci,0,38])} ng2={int(t[ci,0,39])} clk={clk_ghz:.3f}GHz | "
-                                             f"fimg={t[ci,0,30]/1e3:.1f} sh1={t[ci,0,31]/1e3:.1f} g1={t[ci,0,32]/1e3:.1f} g1e={t[ci,0,33]/1e3:.1f} "
-                                             f"g2={t[ci,0,34]/1e3:.1f} sh2={t[ci,0,35]/1e3:.1f} cw={t[ci,0,36]/1e3:.1f} sk={t[ci,0,40]/1e3:.1f}")
-                            # Also show top dw/sw contributors outside MoE
+                                    _plog(f"C1M_QG   c={ci:2d} nexp={int(t[ci,0,37])} ng1={int(t[ci,0,38])} ng2={int(t[ci,0,39])} clk={clk_ghz:.3f}GHz | "
+                                          f"fimg={t[ci,0,30]/1e3:.1f} sh1={t[ci,0,31]/1e3:.1f} g1={t[ci,0,32]/1e3:.1f} g1e={t[ci,0,33]/1e3:.1f} "
+                                          f"g2={t[ci,0,34]/1e3:.1f} sh2={t[ci,0,35]/1e3:.1f} cw={t[ci,0,36]/1e3:.1f} sk={t[ci,0,40]/1e3:.1f}")
                             dws = []
                             psid = 0
                             for sid, nm in seq[1:]:
@@ -482,9 +512,9 @@ class C1Mega:
                                 if dd >= 1.5 or ds >= 1.5:
                                     dws.append(f"{nm}(dw={dd:.1f},sw={ds:.1f})")
                                 psid = sid
-                            self.log("C1M_WAIT " + " ".join(dws))
-                    except Exception:
-                        pass
+                            _plog("C1M_WAIT " + " ".join(dws))
+                    except Exception as e:
+                        _plog(f"C1M_PROF_ERR: {e!r}")
             threading.Thread(target=_prof_loop, daemon=True).start()
 
     # ---------------------------------------------------------------------------------------------- argument blocks
@@ -613,6 +643,11 @@ class C1Mega:
         the run's aux layers, on the current (owner's) stream right after its launch. torch.mean(out=) runs the same
         structured mean_out kernel as .mean(1) into the preallocated B["am"]: nothing allocates while the owner's persistent
         kernel waits for peers that are not launched yet (an allocator miss / OOM retry would sync the device)."""
+        if (self.ix is not None and hasattr(self.ix.X, "aux3_mean")
+                and all(L_ in run for L_ in AUX_LAYERS) and aux.dim() == 3
+                and aux.stride(2) == 1 and (aux.stride(0) % 8) == 0 and (aux.stride(1) % 8) == 0):
+            self.ix.X.aux3_mean(B["Xo"][AUX_LAYERS[0]], B["Xo"][AUX_LAYERS[1]], B["Xo"][AUX_LAYERS[2]], aux)
+            return
         for L_ in run:
             if L_ in AUX_LAYERS:
                 torch.mean(B["Xo"][L_], 1, out=B["am"])

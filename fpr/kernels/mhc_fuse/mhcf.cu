@@ -809,15 +809,17 @@ __device__ __forceinline__ void rsl_st_cs4(void* p, uint4 v) {
 }
 __device__ __forceinline__ uint4 rsl_combine16(const __nv_bfloat16* __restrict__ Y, const int* __restrict__ slotmap,
                                                const __nv_bfloat16* __restrict__ sh, int t, int d0) {
-  int sl[6];
-#pragma unroll
-  for (int k = 0; k < 6; ++k) sl[k] = slotmap[6 * t + k];
+  const int2 sm0 = __ldg((const int2*)(slotmap + 6 * t));
+  const int2 sm1 = __ldg((const int2*)(slotmap + 6 * t + 2));
+  const int2 sm2 = __ldg((const int2*)(slotmap + 6 * t + 4));
+  const int sl[6] = {sm0.x, sm0.y, sm1.x, sm1.y, sm2.x, sm2.y};
   float acc[8];
 #pragma unroll
   for (int q = 0; q < 8; ++q) acc[q] = 0.f;
   uint4 v[6];
 #pragma unroll
   for (int k = 0; k < 6; ++k) v[k] = sl[k] >= 0 ? rsl_ld_cs4(Y + (size_t)sl[k] * D + d0) : make_uint4(0, 0, 0, 0);
+  const uint4 sv = sh ? rsl_ld_cs4(sh + (size_t)t * D + d0) : make_uint4(0, 0, 0, 0);
 #pragma unroll
   for (int k = 0; k < 6; ++k) {
     const __nv_bfloat162* h = (const __nv_bfloat162*)&v[k];
@@ -827,7 +829,6 @@ __device__ __forceinline__ uint4 rsl_combine16(const __nv_bfloat16* __restrict__
       acc[2 * q] += f.x, acc[2 * q + 1] += f.y;
     }
   }
-  const uint4 sv = sh ? *(const uint4*)(sh + (size_t)t * D + d0) : make_uint4(0, 0, 0, 0);
   const __nv_bfloat162* hs = (const __nv_bfloat162*)&sv;
   uint4 o;
   __nv_bfloat162* ho = (__nv_bfloat162*)&o;
@@ -893,23 +894,31 @@ __global__ void __launch_bounds__(256) k_frow_rsl(const __nv_bfloat16* __restric
     uint4* mine = (uint4*)(lbuf + (size_t)par * 4 * R * D);
     const uint4 sent4 = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
     // Pass 1: compute own local combine FIRST while peer NVLink pushes are still landing (zero L2/HBM poll contention)
-    for (int idx = t; idx < PER8; idx += THRB) sy4[idx] = rsl_combine16(Y, slotmap, sh, gt, idx * 8);
-    // Pass 2: poll the 3 peers with backoff only on sentinel hit, then sum in exact rank order 0..3 (100% bit-exact)
-    for (int idx = t; idx < PER8; idx += THRB) {
+    uint4 loc[3];
+    for (int p_ = 0, idx = t; idx < PER8; idx += THRB, ++p_) loc[p_] = rsl_combine16(Y, slotmap, sh, gt, idx * 8);
+    // Pass 2: issue all 3 peer NVLink/L2 loads IN PARALLEL per idx (hides 2/3 load latency), then sum in exact rank order 0..3
+    const int s1 = (rank + 3) & 3, s2 = (rank + 2) & 3, s3 = (rank + 1) & 3;
+    for (int p_ = 0, idx = t; idx < PER8; idx += THRB, ++p_) {
       uint4 v[4];
-      v[rank] = sy4[idx];
-#pragma unroll
-      for (int d = 3; d >= 1; --d) {
-        const int s = (rank + d) & 3;
-        uint4* slot = mine + (size_t)s * n16 + (size_t)r * PER8 + idx;
-        uint4 u = rsl_ld_vol4(slot);
-        while (rsl_has_sent(u.x) || rsl_has_sent(u.y) || rsl_has_sent(u.z) || rsl_has_sent(u.w)) {
-          __nanosleep(64);
-          u = rsl_ld_vol4(slot);
-        }
-        v[s] = u;
-        rsl_st_cs4(slot, sent4);
+      v[rank] = loc[p_];
+      uint4* p1 = mine + (size_t)s1 * n16 + (size_t)r * PER8 + idx;
+      uint4* p2 = mine + (size_t)s2 * n16 + (size_t)r * PER8 + idx;
+      uint4* p3 = mine + (size_t)s3 * n16 + (size_t)r * PER8 + idx;
+      uint4 u1 = rsl_ld_vol4(p1), u2 = rsl_ld_vol4(p2), u3 = rsl_ld_vol4(p3);
+      auto has_s = [](const uint4& u) {
+        return rsl_has_sent(u.x) || rsl_has_sent(u.y) || rsl_has_sent(u.z) || rsl_has_sent(u.w);
+      };
+      bool b1 = has_s(u1), b2 = has_s(u2), b3 = has_s(u3);
+      while (b1 || b2 || b3) {
+        __nanosleep(64);
+        if (b1) { u1 = rsl_ld_vol4(p1); b1 = has_s(u1); }
+        if (b2) { u2 = rsl_ld_vol4(p2); b2 = has_s(u2); }
+        if (b3) { u3 = rsl_ld_vol4(p3); b3 = has_s(u3); }
       }
+      v[s1] = u1; v[s2] = u2; v[s3] = u3;
+      rsl_st_cs4(p1, sent4);
+      rsl_st_cs4(p2, sent4);
+      rsl_st_cs4(p3, sent4);
       uint4 out4;
       __nv_bfloat162* o2 = (__nv_bfloat162*)&out4;
 #pragma unroll

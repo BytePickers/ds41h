@@ -17,6 +17,7 @@
 
 #include "../../../engine/mixed_cxx/fpr_cabi.h"
 #include "../../../kernels/d13s/hsdprep_cabi.h"
+#include "../../../kernels/d13tail/d13tail_cabi.h"
 #include "../../../kernels/pagecopy/pagecopy_cabi.h"
 #include "../../../kernels/engram/engram_cabi.h"   // (v3.26) "engram.ring_copy"
 #include "../../../kernels/rowexp/rowexp_cabi.h"
@@ -124,6 +125,7 @@ Status Engine::init(const FprEngineHandover* h, RunPython run_python, std::strin
     if (const jmin::J* x = c.get("ext")) {   // ND-2: the engine's extension builds (their C tables)
       if (const jmin::J* y = x->get("rowexp")) cfg_.ext_rowexp = y->s;
       if (const jmin::J* y = x->get("hsdprep")) cfg_.ext_hsdprep = y->s;
+      if (const jmin::J* y = x->get("d13tail")) cfg_.ext_d13tail = y->s;
       if (const jmin::J* y = x->get("pagecopy")) cfg_.ext_pagecopy = y->s;   // (v3.10, optional)
     }
     cfg_.gate = b("gate", false); cfg_.nancheck = b("nancheck", false); cfg_.vrows = b("vrows", false);
@@ -716,6 +718,168 @@ Status Engine::pre(int64_t Rk, int64_t R, const std::vector<StepBatch>& b, const
     FprEhBucketRank v;
     if (!bucket_view(Rk, r, &v, err)) return Status::INTERNAL;
     const FprEhRankState& rs = h_->ranks[r];
+    const bool pre_skip_on = !std::getenv("ND_PRE_SKIP") || std::strcmp(std::getenv("ND_PRE_SKIP"), "0") != 0;
+    // ---- ENG_D13_EMPTY: empty rank whose device buffers already hold this bucket's empty state (3/4 ranks on C1)
+    const bool el = pre_skip_on && cfg_.empty && !mig_step_ && host_->empty_eligible(b[r], ct[r]);
+    if (el && r_empty_[r]) {
+      auto it_e = b_empty_.find({Rk, r});
+      if (it_e != b_empty_.end() && it_e->second == epoch_) {
+        stats_["empty_skips"]++;
+        continue;
+      }
+    }
+    // ---- ENG_D13_OWNER + ENG_D13_TFUSE: steady owner rank runs single 1-CTA d13tail.tail (~9 us) instead of pre_full
+    const bool has_upd = !ct[r].win_slot.empty() || !ct[r].bt_upd_slot.empty();
+    bool win_sets_only = true;
+    for (int64_t wb : ct[r].win_blk)
+      if (wb < 0) { win_sets_only = false; break; }
+    std::optional<d13::OwnerSig> osig;
+    std::string own_key;
+    if (pre_skip_on && cfg_.owner && !mig_step_ && !b[r].seqs.empty() && win_sets_only) {
+      std::vector<d13::PrevOf> pv;
+      pv.reserve(b[r].seqs.size());
+      for (const auto& se : b[r].seqs) {
+        int64_t pr = -1, pi = -1;
+        const bool has = prev_of(se.rid, &pr, &pi);
+        pv.push_back(d13::PrevOf{se.rid, has, pr, pi});
+      }
+      if (!has_upd) {
+        osig = host_->owner_sig(r, b[r], ct[r], pv);
+      } else {
+        // Post-pre_full signature for an update-only (no ring clears) step so the NEXT step can immediately owner_skip!
+        CompactTables ct0 = ct[r];
+        ct0.win_slot.clear();
+        ct0.bt_upd_slot.clear();
+        osig = host_->owner_sig(r, b[r], ct0, pv);
+      }
+      if (osig.has_value()) {
+        std::ostringstream os;
+        os << Rk << '|' << epoch_ << '|' << osig->n;
+        for (const auto& sq : osig->seqs)
+          os << ';' << sq.rid << ',' << sq.state_slot << ',' << sq.row0 << ',' << sq.n_rows << ',' << sq.prev_index;
+        os << '|';
+        for (const int64_t si : osig->sample_idx) os << si << ',';
+        own_key = os.str();
+      }
+    }
+    d13::Deltas bd;
+    if (!ct[r].bt_upd_slot.empty()) host_->deltas(r, ct[r], &bd);
+    const int64_t Vw = (int64_t)ct[r].win_slot.size();
+    const int64_t Vb = (bd.any && bd.nu > 0 && !bd.direct) ? (int64_t)bd.pages.size() : 0;
+    const bool bt_ok = !bd.any || (!bd.direct && bd.nu == (int64_t)bd.pages.size());
+    const int64_t Vtot = Vw + Vb;
+    const bool can_owner_win = win_sets_only && bt_ok && Vtot <= rs.rx_ops_max;
+    if (can_owner_win && osig.has_value() && cfg_.tfuse && d13tail_ != nullptr && !own_last_[r].empty() && own_last_[r] == own_key &&
+        v.own_rbase.data != nullptr && v.own_sbase.data != nullptr && rs.engram_b_start.data != nullptr &&
+        v.own_sbase.shape[0] == rs.engram_b_start.shape[0] && rs.dt_d.data != nullptr && rs.next_ids.data != nullptr &&
+        v.idx_rslot.data != nullptr && v.idx_valid.data != nullptr && v.idx_seq_lens[0].data != nullptr &&
+        v.idx_seq_lens[1].data != nullptr && v.idx_cslot[0].data != nullptr && v.idx_cslot[1].data != nullptr &&
+        rs.rx_b32_d.ptr != nullptr && rs.rx_b64_d.ptr != nullptr && rs.nb_d.ptr != nullptr) {
+      const c10::cuda::CUDAGuard dg((c10::DeviceIndex)rs.device);
+      cudaStream_t ss = (cudaStream_t)rs.step_stream;
+      int32_t* d32 = reinterpret_cast<int32_t*>(rs.rx_b32_d.ptr);
+      const std::vector<int64_t> nb = host_->guard_blocks(b[r]);
+      if (nb != prev_nb_[r]) {
+        if (!ck(cudaEventSynchronize((cudaEvent_t)rs.nb.ev[d2h_i_]), "owner nb_ev", err)) return Status::INTERNAL;
+        int64_t* nbh = reinterpret_cast<int64_t*>(rs.nb.h[d2h_i_].ptr);
+        std::memcpy(nbh, nb.data(), nb.size() * sizeof(int64_t));
+        if (!ck(cudaMemcpyAsync(rs.nb_d.ptr, nbh, nb.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ss), "owner nb_d H2D", err) ||
+            !ck(cudaEventRecord((cudaEvent_t)rs.nb.ev[d2h_i_], ss), "owner nb_ev rec", err))
+          return Status::INTERNAL;
+        prev_nb_[r] = nb;
+      }
+      if (Vtot > 0) {
+        // Stage window-page sets (b >= 0) and dbt page updates (b = -(blk + 2) <= -2) into rx ops and let d13tail apply them!
+        const uint8_t rxi = rx_hi_[r];
+        if (!ck(cudaEventSynchronize((cudaEvent_t)rs.rx_h32.ev[rxi]), "owner ops rx_ev", err)) return Status::INTERNAL;
+        int32_t* h32 = reinterpret_cast<int32_t*>(rs.rx_h32.h[rxi].ptr);
+        for (int64_t i = 0; i < Vw; ++i) {
+          h32[3 * i] = (int32_t)ct[r].win_slot[i];
+          h32[3 * i + 1] = (int32_t)ct[r].win_blk[i];
+          h32[3 * i + 2] = (int32_t)ct[r].win_page[i];
+        }
+        for (int64_t i = 0; i < Vb; ++i) {
+          h32[3 * (Vw + i)] = (int32_t)bd.rows[i];
+          h32[3 * (Vw + i) + 1] = -(int32_t)bd.cols[i] - 2;
+          h32[3 * (Vw + i) + 2] = bd.pages[i];
+        }
+        h32[3 * Vtot] = (int32_t)Vtot;
+        if (!ck(cudaMemcpyAsync(d32 + rs.rx_o32[5], h32, (size_t)(3 * Vtot) * sizeof(int32_t), cudaMemcpyHostToDevice, ss),
+                "owner ops H2D", err) ||
+            !ck(cudaMemcpyAsync(d32 + rs.rx_o32[4] + 2, h32 + 3 * Vtot, sizeof(int32_t), cudaMemcpyHostToDevice, ss),
+                "owner nops H2D", err) ||
+            !ck(cudaEventRecord((cudaEvent_t)rs.rx_h32.ev[rxi], ss), "owner ops rx_ev rec", err))
+          return Status::INTERNAL;
+        rx_hi_[r] ^= 1;
+        prev_ops_[r] = true;
+      } else if (prev_ops_[r]) {
+        if (!ck(cudaMemsetAsync(d32 + rs.rx_o32[4] + 2, 0, sizeof(int32_t), ss), "owner nops zero", err))
+          return Status::INTERNAL;
+        prev_ops_[r] = false;
+      }
+      const int32_t* b32 = reinterpret_cast<const int32_t*>(rs.rx_b32_d.ptr);
+      const int64_t* b64 = reinterpret_cast<const int64_t*>(rs.rx_b64_d.ptr);
+      const int64_t Sm = rs.rx_S_max;
+      FprD13tailArgs ta{};
+      ta.c.device = rs.device;
+      ta.c.stream = (cudaStream_t)rs.step_stream;
+      ta.rslot = tp<int64_t>(v.idx_rslot);
+      ta.rbase = tp<const int64_t>(v.own_rbase);
+      ta.n_rslot = (int32_t)v.idx_rslot.shape[0];
+      ta.b_start = tp<int32_t>(rs.engram_b_start);
+      ta.sbase = tp<const int32_t>(v.own_sbase);
+      ta.n_sbase = (int32_t)v.own_sbase.shape[0];
+      ta.tok = tp<int64_t>(v.tok);
+      ta.dt = tp<const int64_t>(rs.dt_d);
+      ta.dt_stride = rs.dt_d.stride[0];
+      ta.n_tok = (int32_t)b[r].n_rows;
+      ta.next_ids = tp<const int64_t>(rs.next_ids);
+      ta.slot = b32 + rs.rx_o32[0];
+      ta.row0 = b32 + rs.rx_o32[1];
+      ta.nrows = b32 + rs.rx_o32[2];
+      ta.start = b64;
+      ta.replay = b64 + Sm;
+      ta.cached = b64 + 2 * Sm;
+      ta.counts = b32 + rs.rx_o32[4];
+      ta.ring = tp<int32_t>(rs.rx_ring);
+      ta.ops = b32 + rs.rx_o32[5];
+      ta.dbt = tp<const int32_t>(rs.rx_dbt);
+      ta.dbt_stride = rs.rx_dbt.stride[0];
+      ta.nc = tp<const int32_t>(rs.rx_nc);
+      ta.R = (int32_t)R;
+      ta.scratch = rs.rx_scratch_slot;
+      ta.pos = tp<int64_t>(v.pos);
+      ta.own = tp<int64_t>(v.own);
+      ta.si = tp<int32_t>(v.si);
+      ta.sl = tp<int32_t>(v.sl);
+      ta.paged = tp<int64_t>(v.paged);
+      ta.start_o = tp<int64_t>(rs.rx_start);
+      ta.seq = tp<int32_t>(rs.rx_seq);
+      ta.err = tp<int32_t>(rs.rx_err);
+      ta.has_seqs = 1;
+      ta.nb = reinterpret_cast<const int64_t*>(rs.nb_d.ptr);
+      ta.valid = reinterpret_cast<const uint8_t*>(v.idx_valid.data);
+      ta.sl1 = tp<int32_t>(v.idx_seq_lens[0]);
+      ta.sl2 = tp<int32_t>(v.idx_seq_lens[1]);
+      ta.cs1 = tp<int64_t>(v.idx_cslot[0]);
+      ta.cs2 = tp<int64_t>(v.idx_cslot[1]);
+      PreOwner po{};
+      po.c.rank = r;
+      po.c.device = rs.device;
+      po.c.stream = (cudaStream_t)rs.step_stream;
+      po.c.R = R;
+      po.c.ph = tp<int64_t>(rs.d2h_pos[d2h_i_]);
+      po.c.oh = tp<int64_t>(rs.d2h_own[d2h_i_]);
+      po.c.pos_d = tp<const int64_t>(v.pos);
+      po.c.own_d = tp<const int64_t>(v.own);
+      po.c.pos_ev = (cudaEvent_t)v.pos_ev[d2h_i_];
+      po.tfuse_fn = d13tail_;
+      po.tfuse_args = &ta;
+      Status s = pre_owner(po, err);
+      if (s != Status::OK) return s;
+      stats_["owner_skips"]++;
+      continue;
+    }
     auto& iu = in_up_i_[{Rk, r}];
     PreFull p;
     p.c.rank = r;
@@ -797,6 +961,28 @@ Status Engine::pre(int64_t Rk, int64_t R, const std::vector<StepBatch>& b, const
     if (s != Status::OK) return s;
     s = device_tokens(r, b[r], ct[r], v, err);   // (Engine._upload_v2's tail; after pre_full's ops: value-identical order)
     if (s != Status::OK) return s;
+    if (osig.has_value() && v.own_sbase.data != nullptr && rs.engram_b_start.data != nullptr &&
+        v.own_sbase.shape[0] == rs.engram_b_start.shape[0]) {
+      if (!ck(cudaMemcpyAsync(v.own_sbase.data, rs.engram_b_start.data, (size_t)v.own_sbase.shape[0] * sizeof(int32_t),
+                              cudaMemcpyDeviceToDevice, (cudaStream_t)rs.step_stream),
+              "sbase keep", err))
+        return Status::INTERNAL;
+      own_last_[r] = own_key;
+      prev_ops_[r] = !ct[r].win_slot.empty();
+      prev_nb_[r] = host_->guard_blocks(b[r]);
+      stats_["owner_full"]++;
+    } else {
+      own_last_[r].clear();
+      prev_ops_[r] = false;
+      prev_nb_[r].clear();
+    }
+    if (el) {
+      r_empty_[r] = true;
+      b_empty_[{Rk, r}] = epoch_;
+      stats_["empty_full"]++;
+    } else {
+      r_empty_[r] = false;
+    }
     iu[0] ^= 1;
     iu[1] ^= 1;
     rx_hi_[r] ^= 1;
@@ -877,6 +1063,11 @@ Status Engine::ext_init(std::string* err) {
   if (cfg_.d13s) {
     hsdprep_ = find_fn(cfg_.ext_hsdprep, "fpr_hsdprep_table", "hsdprep.hsdprep", (int64_t)sizeof(FprHsdprepArgs), err);
     if (hsdprep_ == nullptr) return Status::BAD_ARG;
+  }
+  if (cfg_.tfuse && !cfg_.ext_d13tail.empty()) {
+    std::string e5;
+    d13tail_ = find_fn(cfg_.ext_d13tail, "fpr_d13tail_table", "d13tail.tail", (int64_t)sizeof(FprD13tailArgs), &e5);
+    stats_["d13tail_native"] = d13tail_ != nullptr;
   }
   const int64_t MR = (int64_t)NW * (cfg_.hsd.max_seqs + 1), K1 = std::max(cfg_.k, cfg_.hsd.lane_k) + 1;
   for (int r = 0; r < h_->n_ranks; ++r) {

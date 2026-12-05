@@ -17,27 +17,34 @@ static __device__ __forceinline__ void qmma8_sw64_sync(float (&d)[4], const unsi
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+#ifdef C1M_QG_NOINL
+#define C1M_QG_ATTR __noinline__
+#else
+#define C1M_QG_ATTR __forceinline__
+#endif
+
 template <bool USE_QGMMA>
-static __device__ __forceinline__ void c1moe_qgmma_run(Smem& S, char* ring, char* imgp, long* it_io,
-                                                    unsigned long long* st_w_io, bool has_tim, unsigned ncall,
+static __device__ C1M_QG_ATTR void c1moe_qgmma_run(Smem& S, char* ring, char* imgp, long* it_io,
+                                                    unsigned long long* st_w_io, unsigned long long* tim_p, unsigned ncall,
                                                     int c, int nt, int NR) {
   constexpr int NS = LayCfg<true>::NS, ATTX = LayCfg<true>::ATTX;
   static_assert(NCW == 8 && NCWX == 8 && NRM == 8, "c1moe_qgmma: 2 warpgroups (8 consumer warps), NRM=8");
   const Args& a = S.args;
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
   const int wg = w >> 2, wl = w & 3;
-  const uint32_t ring_u = su32(ring), img = su32(imgp);
+  const uint32_t ring_u = su32(ring), img = su32(imgp + IMG_Q_OFF);
   const unsigned dlo_img = __shfl_sync(~0u, (img & 0x3FFFFu) >> 4, 0);
   long it = *it_io;
   unsigned long long st_w = *st_w_io;
+  const bool has_tim = (tim_p != nullptr);
   auto cbar_ = []() { asm volatile("bar.sync 1, 256;" ::: "memory"); };
   auto cwait_ = [&]() -> uint32_t {
     const int s = (int)(it % NS);
     const unsigned pr = (unsigned)((it / NS) & 1);
     if (has_tim && tid == 0 && !mb_test(su32(&S.full[s]), pr)) {
-      const unsigned long long t0 = gtime();
+      const unsigned long long tw0 = gtime();
       mb_wait(su32(&S.full[s]), pr);
-      st_w += gtime() - t0;
+      st_w += gtime() - tw0;
     } else {
       mb_wait(su32(&S.full[s]), pr);
     }
@@ -49,8 +56,9 @@ static __device__ __forceinline__ void c1moe_qgmma_run(Smem& S, char* ring, char
     ++it;
   };
 
-  // 0. Convert bf16 imgp -> SW64 e4m3 [80 k64 slabs][512 B] at imgp+0
-  fimage_qgmma_fn(imgp, reinterpret_cast<uint8_t*>(imgp + NRM * IMS), S.pv, NR, tid);
+  // 0. Zero-spill 1-barrier BF16 -> SW64 e4m3 at imgp + IMG_Q_OFF (runs after S.route while TMA loads sh1/w13)
+  fimage_qgmma_fn(imgp, S.pv, NR, tid);
+  cbar_();
 
   // 1. Shared GEMM1 (branch-free 2x2 PS=2 QGMMA; wl>=2 clamps to wl=0 and discards output)
   const int wl_sh = wl < 2 ? wl : 0;
@@ -171,6 +179,8 @@ static __device__ __forceinline__ void c1moe_qgmma_run(Smem& S, char* ring, char
   const float iv0 = (2 * t4 < NR) ? pow2i(12 - S.pv[2 * t4]) : 0.f;
   const float iv1 = (2 * t4 + 1 < NR) ? pow2i(12 - S.pv[2 * t4 + 1]) : 0.f;
   int g1_ep = 0;
+  float sh2_scg = 1.f;
+  int sh2_ph[2] = {0, 0};
   for (;;) {
     const uint32_t st = cwait_();
     const uint2 hv = lds64(xh_u + 8 * (uint32_t)(it % NS));
@@ -260,27 +270,30 @@ static __device__ __forceinline__ void c1moe_qgmma_run(Smem& S, char* ring, char
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const int row = g + 8 * (i >> 1), n = 2 * t4 + (i & 1);
-          if (n < NR && S.xk[j][n] >= 0)
-            S.Ybf[n][S.xk[j][n]][16 * wl + row] = __float2bfloat16_rn(gacc[i] * (S.xw[j][n] * 16.f));
+          const int kk = S.xk[j][n];
+          if (n < NR && kk >= 0)
+            S.Ybf[n][kk][16 * wl + row] = __float2bfloat16_rn(gacc[i] * (S.wts[n][kk] * 16.f));
         }
       }
       continue;
     }
     if (typ == 5) {   // Shared GEMM2 FP8 tile ti = val: 6-warp parallel over 18 k-blocks (3 per warp)
       const int ti = val;
-      cbar_();
+      if (ti == 0) cbar_();
       if (w < 6) {
-        const char* sb_ = ring + (st - ring_u);
-        float m = 0.f;
-        if (g < NR)
-          for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(sb_ + L_S2_HM + (u * NRM + g) * 4));
-        const float scg = pow2i(p_of(m));
+        if (ti == 0) {
+          float m = 0.f;
+          if (g < NR)
+            for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(imgp + NR * IR * 2 + (u * NRM + g) * 4));
+          sh2_scg = pow2i(p_of(m));
+        }
+        const float scg = sh2_scg;
         float accs[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int kbi = 0; kbi < 3; ++kbi) {
           const int kb = 3 * w + kbi;
           uint4 bv = make_uint4(0u, 0u, 0u, 0u);
-          if (g < NR) bv = p8_f16(*(const uint4*)(sb_ + L_S2_HS + g * IR * 2 + (32 * kb + 8 * t4) * 2), scg);
+          if (g < NR) bv = p8_f16(*(const uint4*)(imgp + g * IR * 2 + (32 * kb + 8 * t4) * 2), scg);
           const uint32_t ra = st + g * IR + kb * 32 + 8 * t4;
           const uint2 wgv = lds64(ra), whv = lds64(ra + 8 * IR);
           const unsigned pg_ = __byte_perm(wgv.x, wgv.y, 0x6420), qg = __byte_perm(wgv.x, wgv.y, 0x7531);
@@ -302,15 +315,15 @@ static __device__ __forceinline__ void c1moe_qgmma_run(Smem& S, char* ring, char
       }
       cbar_();
       if (w == 0) {
-        const char* sb_ = ring + (st - ring_u);
-        int ph[2];
+        if (ti == 0) {
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-          const int n = 2 * t4 + q;
-          float m = 0.f;
-          if (n < NR)
-            for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(sb_ + L_S2_HM + (u * NRM + n) * 4));
-          ph[q] = p_of(m);
+          for (int q = 0; q < 2; ++q) {
+            const int n = 2 * t4 + q;
+            float m = 0.f;
+            if (n < NR)
+              for (int u = 0; u < SH_NU; ++u) m = fmaxf(m, *(const float*)(imgp + NR * IR * 2 + (u * NRM + n) * 4));
+            sh2_ph[q] = p_of(m);
+          }
         }
 #pragma unroll
         for (int i2 = 0; i2 < 4; ++i2) {
@@ -318,7 +331,7 @@ static __device__ __forceinline__ void c1moe_qgmma_run(Smem& S, char* ring, char
 #pragma unroll
           for (int ww = 0; ww < 6; ++ww) tot += S.red[(ww * 32 + lane) * 4 + i2];
           const int row = g + 8 * (i2 >> 1), n = 2 * t4 + (i2 & 1);
-          if (n < NR) S.shbf[n][16 * ti + row] = __float2bfloat16_rn(tot * pow2i(-ph[i2 & 1]));
+          if (n < NR) S.shbf[n][16 * ti + row] = __float2bfloat16_rn(tot * pow2i(-sh2_ph[i2 & 1]));
         }
       }
       crel_();

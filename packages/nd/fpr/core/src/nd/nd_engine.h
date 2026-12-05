@@ -57,7 +57,7 @@ struct Cfg {            // config_json (the engine's D13 / HSD / HSDT settings, 
   int64_t mixed_max_rows = 0;   // (v3.4) the largest mixed bucket R (A / T): nd's own mixed upload staging (0 = none)
   // ND-2: the extensions' C tables (dlopen of the engine's own builds)
   // what native decode cannot do (gate head, NANCHECK, VROWS -> async_ok refuses), D13's ERR_EVERY / RES_OWNER
-  std::string ext_rowexp, ext_hsdprep;
+  std::string ext_rowexp, ext_hsdprep, ext_d13tail;
   std::string ext_pagecopy;   // (v3.10) the pagecopy extension's path (its fpr_pagecopy_table: native page copies)
   bool gate = false, nancheck = false, vrows = false, res_owner = true;
   int64_t err_every = 1;
@@ -237,6 +237,8 @@ class Engine : public IEngine2b, public IMixed2b {
   std::array<bool, NW> r_empty_{};
   std::map<std::pair<int64_t, int>, int64_t> b_empty_;                  // (R, rank) -> epoch
   std::array<std::string, NW> own_last_;                               // serialized (R, owner signature, epoch)
+  std::array<bool, NW> prev_ops_{};                                    // true if last step wrote non-zero rx counts[2]
+  std::array<std::vector<int64_t>, NW> prev_nb_{};                     // last uploaded guard_blocks (nb_d) per rank
   // steady path (d13s.py)
   std::string prev_sig_;
   Handle* inflight_ = nullptr;
@@ -249,6 +251,7 @@ class Engine : public IEngine2b, public IMixed2b {
   bool have_cur_ = false;
   int (*rx_advance_)(const void*) = nullptr;
   int (*hsdprep_)(const void*) = nullptr;
+  int (*d13tail_)(const void*) = nullptr;
   static constexpr int NRING = 4;                                       // d13s.NRING (+ one set for synchronous extraction)
   struct ResSet { int32_t* ns[NW] = {}; int64_t* smp[NW] = {}; cudaEvent_t ev[NW] = {}; Handle* owner = nullptr; };
   std::array<ResSet, NRING + 1> res_{};

@@ -43,7 +43,7 @@ def ext(nrm=4):
     suf = "" if int(nrm) == 4 else f"_n{int(nrm)}"
     bd = os.environ.get("C1IDX_HOST_BUILD", os.path.join(HERE, "build_c1idx_host")) + suf
     os.makedirs(bd, exist_ok=True)
-    defs = [f"-DC1M_NRM={int(nrm)}"] + (["-DC1IDX_NO_V14"] if int(nrm) > 4 else [])
+    defs = [f"-DC1M_NRM={int(nrm)}"] + (["-DC1IDX_NO_UNI"] if int(nrm) > 4 else [])
     return load(name="c1idx_host_ext" + suf, sources=[os.path.join(HERE, "c1idx_host.cu")], build_directory=bd,
                 extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a"] + defs, verbose=False)
 
@@ -259,7 +259,7 @@ class C1Idx:
         ntc = (W["comp_w"].shape[0] // 16) if kind == 2 else 0
         ints = [L, ratio, rpp, PB, LMAX, LMAX // 8, ti.stride(0), kind, self.NRM, ntc,
                 ring.stride(0) if ring is not None else 0, PB, 8 if os.environ.get("C1IDX_SEL2", "0") == "1" else 0,
-                v["dbt"].stride(0) if fold else 0, 0 if self.NRM > 4 else self.dthr, 0 if self.NRM > 4 else self.uni]
+                v["dbt"].stride(0) if fold else 0, self.dthr, 0 if self.NRM > 4 else self.uni]
         b = self.X.pack_ix(ptrs, ints, [EPS]).to(self.eng.devs[owner])
         self._ix[key] = b
         return b

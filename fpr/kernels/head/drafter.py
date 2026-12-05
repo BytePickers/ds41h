@@ -164,7 +164,7 @@ def x2_ext():
                        ("ENG_MOE_X2_G2_MAXN", "X2_G2_MAXN"), ("ENG_MOE_X2_G2_PS", "X2_G2_PS"),
                        ("ENG_MOE_X2_G1_PTH128", "X2_G1_PTH128"), ("ENG_MOE_X2_G1_CREG", "X2_G1_CREG"),
                        ("ENG_MOE_X2_G2_PTH128", "X2_G2_PTH128"), ("ENG_MOE_X2_EARLY_ARR", "X2_EARLY_ARR"),
-                       ("ENG_MOE_X2_G2_NOINL_HI", "X2_G2_NOINL_HI")):
+                       ("ENG_MOE_X2_G2_NOINL_HI", "X2_G2_NOINL_HI"), ("ENG_MOE_X2_GQ8_CS", "X2_GQ8_CS")):
             v = os.environ.get(ek, "").strip()
             if v:
                 d[dk] = v
@@ -234,6 +234,10 @@ HSD_ATTN_HG_MAXR = int(os.environ.get("HSD_ATTN_HG_MAXR", "32"))   # drafter buc
                                                                      # FlashMLA (its planner suits large batches)
 HSD_TPWO = os.environ.get("HSD_TPWO", "0") == "1"
 HSD_TPWO_MAXR = int(os.environ.get("HSD_TPWO_MAXR", "32"))
+HSD_RSL = os.environ.get("HSD_RSL", "0") == "1"   # R11: fused Lamport RS (k_rs_cpushl_push + mhcf::k_frow_rsl) for Rd >= 64
+HSD_RSL_GRID = int(os.environ.get("HSD_RSL_GRID", "396"))
+HSD_AGF = os.environ.get("HSD_AGF", "0") == "1"   # R11: overlap drafter f NVLink ag_push_noep with router for Rd >= 64
+HSD_WOA_FP8 = os.environ.get("HSD_WOA_FP8", "0") == "1"   # R11: fuse inv_rope + FP8 wo_a (ropeq64 + fp8_einsum) in dense_fp8
 HSD_SKW8_NAMES = tuple(x for x in os.environ.get("HSD_SKW8_NAMES", "wq_b,wo_a,wo_b").split(",") if x)
 HSD_SKW8_S = dict(dict(wq_b=1, wo_a=2, wo_b=4), **{k: int(v) for k, v in (kv.split(":") for kv in
                                                                            os.environ.get("HSD_SKW8_S", "").split(",") if kv)})
@@ -366,7 +370,7 @@ class DraftRank:
                 hsh=e(Tall, I_RANK, dt=bf), sh=e(Tall, D, dt=bf), empty_f=torch.zeros(0, device=dv),
                 x2ctr=torch.zeros(4, dtype=torch.int32, device=dv),
             )
-            if HSD_MOE_X2 and 192 <= Tall <= 1365:
+            if HSD_MOE_X2 and 192 <= Tall <= 2048:
                 x2_ext()
             self.b["ptok0"] = torch.zeros(0, dtype=torch.int32, device=dv)
             self.sh_stream = None  # v4: the shared expert on a side stream
@@ -532,6 +536,16 @@ class DraftRank:
                     B[nm + "8"] = (w / s_[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
                     B[nm + "8s"] = s_[None, :].contiguous()
                     del w
+            if HSD_WOA_FP8 and "wo_a8" not in B:
+                from vllm.model_executor.layers.quantization.utils.fp8_utils import deepgemm_post_process_fp8_weight_block
+                w = B["wo_aT"].transpose(1, 2).contiguous().float()   # [8, 1024, 4096]
+                wb = w.view(8, 8, 128, 32, 128)
+                s128 = wb.abs().amax(dim=(2, 4)).clamp_min(1e-12) / 448.0   # [8, 8, 32]
+                wq = (wb / s128[:, :, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(8192, 4096).contiguous()
+                B["wo_a8"] = {"wo_a": deepgemm_post_process_fp8_weight_block(
+                    wq=wq, ws=s128.reshape(64, 32).contiguous(), quant_block_shape=(128, 128),
+                    use_e8m0=False, is_bmm=True, bmm_batch_size=8)}
+                del w, wb, s128, wq
         if "xq" not in self.b:
             dv = self.dev
             self.b["xq"] = torch.empty(self.Rd * 8192, dtype=torch.float8_e4m3fn, device=dv)  # flat: [Rd, K] views
@@ -577,11 +591,16 @@ class DraftRank:
                                    tile_scheduler_metadata=self.sched, is_fp8_kvcache=True, indices=b["idx"],
                                    topk_length=b["lens"], softmax_scale=HD ** -0.5, attn_sink=B["sink"], out=b["o"])
         o3 = b["o"].view(Rd, NH, HD)
-        kd.inv_rope(o3, b["q_pos"], self.cos_sin)
         if getattr(self, "tpc", None) is not None:   # HSD_TPWO: wo_a / wo_b in the tps / wo_tp / tpr stages
+            kd.inv_rope(o3, b["q_pos"], self.cos_sin)
             return
-        if not self._sk(B, "wo_a", b["o"].view(Rd, NH * HD), b["z"], 8192, 4096, 1024, 4096):
-            torch.bmm(o3.view(Rd, 8, 4096).transpose(0, 1), B["wo_aT"], out=b["z"].view(Rd, 8, 1024).transpose(0, 1))
+        if self.dense_fp8 and B.get("wo_a8") is not None:
+            import attn_act8 as AA8
+            AA8.wo_a(B["wo_a8"], o3, b["q_pos"], self.cos_sin, b["z"].view(Rd, 8, 1024))
+        else:
+            kd.inv_rope(o3, b["q_pos"], self.cos_sin)
+            if not self._sk(B, "wo_a", b["o"].view(Rd, NH * HD), b["z"], 8192, 4096, 1024, 4096):
+                torch.bmm(o3.view(Rd, 8, 4096).transpose(0, 1), B["wo_aT"], out=b["z"].view(Rd, 8, 1024).transpose(0, 1))
         if self.dense_fp8:
             self._mm8(b["z"], B, "wo_b", b["y"])
         elif not self._sk(B, "wo_b", b["z"], b["y"], 5120, 8192):
@@ -642,7 +661,7 @@ class DraftRank:
         b, B, m, e = self.b, self.blocks[i], self.m, self.me
         Tall = self.Tall
         fall = b["gf"].view(torch.bfloat16).view(Tall, D)
-        if self.moe_mode == "v4" and HSD_R2R and Tall <= 1365:
+        if self.moe_mode == "v4" and HSD_R2R and Tall <= 2048:
             return self._moe_v4(B, m, fall, None, None, Tall, rows=b["gr"])
         ids = b["gr"][:, :24].contiguous().view(torch.int32).view(Tall, TOPK_PAD)
         wts = b["gr"][:, 24:48].contiguous().view(torch.float32).view(Tall, TOPK_PAD)
@@ -672,7 +691,7 @@ class DraftRank:
         """The kernels/moe_v4 drop-in: its route2 (pair items in t2) + prepr6 + its GEMMs,
         the shared expert on a side stream (forked before route2, joined before combine). H, Y bit-identical."""
         e4, r4 = v4_ext()
-        use_x2 = HSD_MOE_X2 and 192 <= Tall <= 1365
+        use_x2 = HSD_MOE_X2 and 192 <= Tall <= 2048
         xm = x2_ext() if use_x2 else None
         q_ov = bool(use_x2 and os.environ.get("ENG_MOE_X2_QOVERLAP", "0") == "1" and hasattr(xm, "quant_tok"))
         if self.sh_stream is None:
@@ -680,20 +699,26 @@ class DraftRank:
                 "moe_v4 route2 needs larger tables"
             self.sh_stream = torch.cuda.Stream(device=self.dev, priority=int(os.environ.get("ENG_SIDE_PRIO", "0")))
         cur = torch.cuda.current_stream()
+        sh_defer = int(os.environ.get("ENG_MOE_SH_DEFER", "0")) if (use_x2 and q_ov) else 0
         ev = torch.cuda.Event()
         ev.record(cur)
         self.sh_stream.wait_event(ev)
         ev_qt = None
-        with torch.cuda.stream(self.sh_stream):
-            if q_ov:
-                xm.quant_tok(fall, m["img"])
-                ev_qt = torch.cuda.Event()
-                ev_qt.record(self.sh_stream)
+        ev2 = None
+        def _run_sh():
+            nonlocal ev2
             torch.mm(fall, B["sw13"].t(), out=m["gu"])
             e4.swiglu(m["gu"], m["hsh"])
             torch.mm(m["hsh"], B["sw2"].t(), out=m["sh"])
             ev2 = torch.cuda.Event()
             ev2.record(self.sh_stream)
+        with torch.cuda.stream(self.sh_stream):
+            if q_ov:
+                xm.quant_tok(fall, m["img"])
+                ev_qt = torch.cuda.Event()
+                ev_qt.record(self.sh_stream)
+            if sh_defer == 0:
+                _run_sh()
         if rows is not None:   # HSD_R2R: ids / weights read in place from the routing rows (identical tables)
             r4.route2r(rows, Tall, m["ecs"], m["t1"], m["t2"], m["counts"], m["slotmap"], m["rts"], m["sms"])
         else:
@@ -707,6 +732,12 @@ class DraftRank:
                 xm.gather_q8(m["ecs"], m["counts"], m["img"], Tall, 0)
             else:
                 xm.gather_w8(fall, m["ecs"], m["counts"], m["img"], asc, 0)
+            if sh_defer != 0:
+                ev_sh_go = torch.cuda.Event()
+                ev_sh_go.record(cur)
+                with torch.cuda.stream(self.sh_stream):
+                    self.sh_stream.wait_event(ev_sh_go)
+                    _run_sh()
             xm.gemm1(B["w13"], B["s13"], m["ecs"], m["counts"], m["img"], m["himg"], m["x2ctr"], asc, hsc, 0)
             xm.gemm2(B["w2"], B["s2"], m["ecs"], m["counts"], m["himg"], m["Y"], m["x2ctr"], hsc, 0)
         else:
@@ -714,7 +745,8 @@ class DraftRank:
             e4.gemm1r(B["w13"], B["s13"], m["ecs"], m["t1"], m["counts"], m["img"], m["himg"], 0)
             e4.gemm2r(B["w2"], B["s2"], m["ecs"], m["t2"], m["counts"], m["himg"], m["Y"], 0)
         cur.wait_event(ev2)
-        e4.combine(m["Y"], m["slotmap"], m["sh"], m["part"])
+        if not (getattr(self, "use_rsl", False) and getattr(self, "mhcf_on", False) and self.Rd <= 512):
+            e4.combine(m["Y"], m["slotmap"], m["sh"], m["part"])
 
     def final_bd(self):
         b, B = self.b, self.blocks[-1]
@@ -747,7 +779,9 @@ class PeerComm:
         import comm_head
         self.e = comm_head.ext()
         self.e.enable_peers(W)
-        self.ranks, self.ncta = ranks, ncta
+        self.ranks = ranks
+        ncta_hi = int(os.environ.get("HSD_COMM_NCTA_HI", "0") or 0)
+        self.ncta = max(ncta, ncta_hi) if (ncta_hi > 0 and ranks[0].Rd >= 120) else ncta
         z = lambda r: torch.zeros(4, dtype=torch.int32, device=r.dev)  # noqa: E731
         self.fl_f = [z(r) for r in ranks]
         self.fl_s = [z(r) for r in ranks]
@@ -757,13 +791,28 @@ class PeerComm:
         self.gr = [r.b["gr"] for r in ranks]
         self.rsb = [r.b["rs"].view(torch.uint8) for r in ranks]
         self.tp = HSD_TPWO and ranks[0].Rd <= HSD_TPWO_MAXR
-        if self.tp:
+        self.rsl = HSD_RSL and 64 <= ranks[0].Rd <= 512
+        self.agf = HSD_AGF and 64 <= ranks[0].Rd <= 512
+        if self.tp or self.rsl or self.agf:
             from torch.utils.cpp_extension import load
             phys = os.path.dirname(os.path.dirname(HERE))
             bd = os.path.join(phys, "engine/build/eng_comm_c1")
             os.makedirs(bd, exist_ok=True)
             self.x = load(name="eng_comm_c1", sources=[os.path.join(phys, "kernels/sp_layer/comm_c1.cu")], build_directory=bd,
                           extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a"], verbose=False)
+        if self.agf:
+            self.ag_stream = [torch.cuda.Stream(device=r.dev, priority=-1) for r in ranks]
+            self.agf_fl = [z(r) for r in ranks]
+            for r in ranks:
+                r.agf_pc = self
+        if self.rsl:
+            Rd = ranks[0].Rd
+            self.rsl_grid = min(HSD_RSL_GRID, 132) if Rd <= 128 else HSD_RSL_GRID
+            self.rsl_lbufs = [torch.full((2, W, Rd, D), -0.0, dtype=torch.bfloat16, device=r.dev) for r in ranks]
+            self.rsl_tick = [torch.zeros(self.rsl_grid, dtype=torch.int32, device=r.dev) for r in ranks]
+            for r in ranks:
+                r.use_rsl = True
+        if self.tp:
             Rd, T, bf = ranks[0].Rd, W * ranks[0].Rd, torch.bfloat16
             mk = lambda shape, dt, r: torch.zeros(shape, dtype=dt, device=r.dev)  # noqa: E731
             self.og = [mk((T, 8192), bf, r) for r in ranks]
@@ -795,12 +844,26 @@ class PeerComm:
 
     def ag_f_rank(self, i):
         r = self.ranks[i]
+        ev = getattr(r, "_agf_ev", None)
+        if ev is not None:
+            r._agf_ev = None
+            nc_r = min(self.ncta, 4)
+            self.e.ag_push(r.b["route_row"], i, self.gr, self.fl_f, self.ep_f[i], nc_r)
+            torch.cuda.current_stream().wait_event(ev)
+            self.e.wait(self.fl_f[i], self.ep_f[i], W * nc_r)
+            self.e.wait(self.agf_fl[i], self.ep_f[i], W * self.ncta)
+            return
         self.e.ag_push2(r.b["f"].view(torch.uint8).view(r.Rd, D * 2), r.b["route_row"], i, self.gf, self.fl_f, self.gr,
                         self.ep_f[i], self.ncta)
         self.e.wait(self.fl_f[i], self.ep_f[i], W * self.ncta)
 
     def rs_rank(self, i):
         r = self.ranks[i]
+        if self.rsl and getattr(r, "mhcf_on", False) and r.Rd <= 512:
+            self.x.rs_cpushl_push(r.m["Y"], r.m["slotmap"], r.m["sh"], r.Rd, i, self.rsl_lbufs, self.rsl_tick[i],
+                                  r.b["gr"], self.rsl_grid)
+            r.fold_rsl = (r.m["Y"], r.m["slotmap"], r.m["sh"], self.rsl_lbufs[i], self.rsl_tick[i], r.b["gr"], i)
+            return
         self.e.rs_push(r.m["part"], i, self.rsb, self.fl_s, self.ep_s[i], self.ncta)
         if r.fuse_rs and (r.Rd <= 128 or r.mhc2):  # the next boundary waits + sums (boundary_rs); no k_rs_sum
             r.fold = (self.fl_s[i], self.ep_s[i], W * self.ncta)

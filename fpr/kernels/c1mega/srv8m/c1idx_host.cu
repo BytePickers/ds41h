@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <ATen/cuda/CUDAContext.h>
 
 #include "c1e0.cuh"
 #include "c1e0k.cuh"   // E0 as its own launch: k_e0
@@ -163,7 +164,7 @@ void e0_run(torch::Tensor e0b, int64_t rank, int64_t stream) {
   TORCH_CHECK(rank >= 0 && rank < c1e0::W, "e0_run: rank");
   const c10::cuda::CUDAGuard g(e0b.device());
   TORCH_CHECK(e0_attr_set(e0b.device().index()), "e0_run: device index");
-  c1e0k::k_e0<<<c1e0::NCTA, c1e0k::THR, c1e0k::SMEM, reinterpret_cast<cudaStream_t>(stream)>>>(
+  c1e0k::k_e0<<<c1e0k::GRID, c1e0k::THR, c1e0k::SMEM, reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const c1e0::E0Args*>(e0b.data_ptr()), (int)rank);
   const cudaError_t e = cudaGetLastError();
   TORCH_CHECK(e == cudaSuccess, "k_e0 launch: ", cudaGetErrorString(e));
@@ -176,6 +177,52 @@ std::vector<int64_t> e0_warm() {
   cudaFuncAttributes fa{};
   TORCH_CHECK(cudaFuncGetAttributes(&fa, c1e0k::k_e0) == cudaSuccess, "e0_warm: cudaFuncGetAttributes(k_e0)");
   return {(int64_t)fa.numRegs, (int64_t)c1e0k::SMEM, (int64_t)fa.localSizeBytes, (int64_t)c1e0k::THR};
+}
+// R11: Fused 3-layer DSpark aux mean (replaces 6 PyTorch reduce+copy kernels = 20 us -> ~2.5 us on C1 L, bit-exact)
+__global__ void k_aux3_mean(const __nv_bfloat16* __restrict__ x0, const __nv_bfloat16* __restrict__ x1,
+                            const __nv_bfloat16* __restrict__ x2, __nv_bfloat16* __restrict__ dst,
+                            int M, long long dst_s0, long long dst_s1) {
+  constexpr int D = 5120, PER = D / 8;
+  const int row = blockIdx.x / 3, layer = blockIdx.x % 3;
+  if (row >= M) return;
+  const __nv_bfloat16* src = (layer == 0 ? x0 : (layer == 1 ? x1 : x2)) + (size_t)row * 4 * D;
+  __nv_bfloat16* out = dst + (size_t)row * dst_s0 + (size_t)layer * dst_s1;
+  for (int q = threadIdx.x; q < PER; q += blockDim.x) {
+    const uint4 v0 = reinterpret_cast<const uint4*>(src + 0 * D)[q];
+    const uint4 v1 = reinterpret_cast<const uint4*>(src + 1 * D)[q];
+    const uint4 v2 = reinterpret_cast<const uint4*>(src + 2 * D)[q];
+    const uint4 v3 = reinterpret_cast<const uint4*>(src + 3 * D)[q];
+    const __nv_bfloat162* h0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+    const __nv_bfloat162* h1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+    const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&v2);
+    const __nv_bfloat162* h3 = reinterpret_cast<const __nv_bfloat162*>(&v3);
+    uint4 o;
+    __nv_bfloat162* ho = reinterpret_cast<__nv_bfloat162*>(&o);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 f0 = __bfloat1622float2(h0[j]), f1 = __bfloat1622float2(h1[j]);
+      const float2 f2 = __bfloat1622float2(h2[j]), f3 = __bfloat1622float2(h3[j]);
+      ho[j] = __floats2bfloat162_rn((f0.x + f1.x + f2.x + f3.x) * 0.25f,
+                                    (f0.y + f1.y + f2.y + f3.y) * 0.25f);
+    }
+    reinterpret_cast<uint4*>(out)[q] = o;
+  }
+}
+void aux3_mean(torch::Tensor x0, torch::Tensor x1, torch::Tensor x2, torch::Tensor dst) {
+  const c10::cuda::CUDAGuard g(dst.device());
+  const int M = (int)x0.size(0);
+  TORCH_CHECK(x0.is_contiguous() && x1.is_contiguous() && x2.is_contiguous() &&
+                  x0.scalar_type() == torch::kBFloat16 && dst.scalar_type() == torch::kBFloat16 &&
+                  dst.dim() == 3 && dst.size(0) >= M && dst.size(1) == 3 && dst.size(2) == 5120 &&
+                  dst.stride(2) == 1 && (dst.stride(0) % 8) == 0 && (dst.stride(1) % 8) == 0,
+              "aux3_mean: shapes/strides");
+  k_aux3_mean<<<M * 3, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __nv_bfloat16*>(x0.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(x1.data_ptr()),
+      reinterpret_cast<const __nv_bfloat16*>(x2.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(dst.data_ptr()), M, dst.stride(0), dst.stride(1));
+  const cudaError_t e = cudaGetLastError();
+  TORCH_CHECK(e == cudaSuccess, "aux3_mean launch: ", cudaGetErrorString(e));
 }
 int64_t ix_bytes() { return (int64_t)sizeof(c1ix::IxLayer); }
 int64_t eg_bytes() { return (int64_t)sizeof(c1eg::EngArgs); }
@@ -192,6 +239,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("e0_bytes", &c1ixh::e0_bytes);
   m.def("e0_run", &c1ixh::e0_run);
   m.def("e0_warm", &c1ixh::e0_warm);
+  m.def("aux3_mean", &c1ixh::aux3_mean);
   m.def("ix_bytes", &c1ixh::ix_bytes);
   m.def("eg_bytes", &c1ixh::eg_bytes);
   m.def("xs_bytes", &c1ixh::xs_bytes);

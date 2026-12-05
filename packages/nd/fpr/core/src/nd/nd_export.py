@@ -1056,6 +1056,12 @@ class Exporter:
                 ext["hsdprep"] = str(getattr(DS.ext(), "__file__", "") or "")
             except Exception:  # noqa: BLE001
                 ext["hsdprep"] = ""
+        if bool(M.TFUSE):
+            try:
+                DT = M._d13tail()
+                ext["d13tail"] = str(getattr(DT.ext(), "__file__", "") or "") if DT else ""
+            except Exception:  # noqa: BLE001
+                ext["d13tail"] = ""
         c.update(ext=ext, gate=bool(getattr(H, "gate", None) is not None), nancheck=bool(getattr(EM, "NANCHECK", False)),
                  vrows=bool(getattr(d13, "vrows", None) is not None), res_owner=bool(getattr(M, "RES_OWNER", False)),
                  err_every=int(getattr(M, "ERR_EVERY", 1)))

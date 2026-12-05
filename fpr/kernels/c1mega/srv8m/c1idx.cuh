@@ -36,7 +36,7 @@ constexpr uint32_t POS_INF_KEY = 0xff800000u;  // ukey(+inf)
 // candidates (keys + 16-bit positions; first the staged keys of the row or its block maxima), the compaction list (also
 // the selected blocks), the row's 512 positions
 constexpr int RS_BINS = 2048;                  // 11-bit radix digits (windows below the keys' highest differing bit)
-constexpr int CMAX = 5952;                     // candidates (rows up to 5,952 positions: every element)
+constexpr int CMAX = (NRM >= 8) ? 12288 : 5952; // candidates (NRM=8 has 107 KB imgp+ATTX scratch -> direct select up to 12,288!)
 // staged keys / candidates are stored one padding word per 32 (index i at i + i / 32): thread-contiguous chunks of 16 or 32
 // items then read conflict-free (32-way / 16-way bank conflicts otherwise)
 __device__ __forceinline__ int pidx(int i) { return i + (i >> 5); }
@@ -72,11 +72,11 @@ constexpr int DCB = 64;   // (v14d) coarse bins per histogram row (32 digits eac
                           // being DS_H's 4, DS_HB's 4, DS_H2's 8 (stage 1 / 2 read 64 + 32 words per row, not 2,048)
 constexpr int DS_H = 0, DS_HB = DS_H + NRM * DBINS, DS_H2 = DS_HB + NRM * DBINS, DS_CO = DS_H2 + 2 * NRM * DBINS,
               DS_C = DS_CO + 4 * NRM * DCB,
-              DS_DBG = DS_C + 16,   // (tests: [L / 4][8 rows] list length | boundary group << 16 of index layer L)
-              DS_UMC = DS_DBG + 80, UMC_W = 336,   // (v14f) per-CTA union-map cache [132][8 x 8 x 5 map, T, epoch]
+              DS_DBG = DS_C + 4 * NRM,   // (tests: [L / 4][2*NRM rows] list length | boundary group << 16 of index layer L)
+              DS_UMC = DS_DBG + 10 * 2 * NRM, UMC_W = 336,   // (v14f) per-CTA union-map cache [132][8 x 8 x 5 map, T, epoch]
               DS_LK = DS_UMC + NCTA_IX * UMC_W, DS_LP = DS_LK + NRM * DCAP, DS_BK = DS_LP + NRM * DCAP,
               DS_BP = DS_BK + NRM * DCAP,
-              DS_WORDS = DS_BP + NRM * DCAP, DS_ZW = DS_C + 8;   // (v14b: [0, DS_ZW) zero between index layers; DS_C + 8 + q
+              DS_WORDS = DS_BP + NRM * DCAP, DS_ZW = DS_C + 2 * NRM;   // (v14b: [0, DS_ZW) zero between index layers; DS_C + 2*NRM + q
                                                                   // tests' debug: list length | boundary group << 16)
 
 struct IdxArgs {
@@ -878,8 +878,9 @@ __device__ __forceinline__ void ds_flush(int hso, int hbo, unsigned* dsc, unsign
       }
     }
   }
-  {   // the coarse rows: thread t = row t / 64, coarse bin t % 64 (32 digits: 16 u16-pair / 8 u8-quad words, rotated by t)
-    const int r = tid >> 6, cbn = tid & 63;
+  for (int r0 = 0; r0 < NRM; r0 += 4) {   // the coarse rows: thread t = row r0 + t / 64, coarse bin t % 64 (32 digits)
+    const int r = r0 + (tid >> 6), cbn = tid & 63;
+    if (r >= NRM) continue;
     if ((smask >> r) & 1u) {
       const unsigned* h = sptr<const unsigned>(hso) + r * (DBINS / 2) + cbn * 16;
       unsigned sum = 0u;
@@ -973,7 +974,8 @@ __device__ __forceinline__ unsigned ldcg_if(const void* p, bool pr) {
 }
 // stage 1 / 2 shared words after the selection scratch (SC_DS, ints): d1 / #above d1 of the 8 rows (select 0..3, candidate
 // 4..7), the warps' totals / bases [8][8], stage 2's words; the level-2 histograms (stage 1, shared, u16-packed [8][1024])
-constexpr int SC_DS = SC_BYTES, SD_D1 = 0, SD_AB1 = 8, SD_WT = 16, SD_S2 = 80, SD_N = 96, GMAX = CTH;
+constexpr int SC_DS = SC_BYTES, SD_D1 = 0, SD_AB1 = 2 * NRM, SD_WT = 4 * NRM, SD_S2 = 4 * NRM + 2 * NRM * 8,
+              SD_N = SD_S2 + 16, GMAX = CTH;
 constexpr int S1K = 8;   // stage 1: at most 8 chunks of 256 keys per CTA and row (rows up to 270,336 keys: >= LMAX)
 static_assert(SC_CKEY + 2 * GMAX * 4 <= SC_CPOS && (3 * CTH + TOPK) * 4 <= SC_WS, "v14d scratch");
 #ifdef C1IDX_V14_S1T
@@ -998,10 +1000,12 @@ __device__ __forceinline__ void ds_s1(const IdxArgs& a, int* sd, const int (&nq)
       u[q][k] = ldcg_if(src + (i < nq[q] ? i : 0), i < nq[q]);
     }
   }
-  if ((qm >> w) & 1u) {   // warp w: row w's digit (w < 4: select, K = 512; else candidate, K = 2,048)
-    const int fo = w < NRM ? DS_H + w * DBINS : DS_HB + (w - NRM) * DBINS;
-    const GF f = gfind(a.dsc + fo, ds_co(a.dsc, fo), w < NRM ? TOPK : CAND_K, lane);
-    if (lane == 0) sd[SD_D1 + w] = f.d, sd[SD_AB1 + w] = f.ab;
+  for (int q = w; q < 2 * NRM; q += CTH / 32) {   // warp w: row q's digit (q < NRM: select, K = 512; else candidate, K = 2,048)
+    if ((qm >> q) & 1u) {
+      const int fo = q < NRM ? DS_H + q * DBINS : DS_HB + (q - NRM) * DBINS;
+      const GF f = gfind(a.dsc + fo, ds_co(a.dsc, fo), q < NRM ? TOPK : CAND_K, lane);
+      if (lane == 0) sd[SD_D1 + q] = f.d, sd[SD_AB1 + q] = f.ab;
+    }
   }
   cbar();
   sstamp(st, 0, tid);
@@ -1095,7 +1099,7 @@ __device__ __noinline__ void ds_stage1(const IdxArgs& a, int so, const int (&ne)
 // keys per CTA), so stage 2 knows the K-th key's top 22 bits.
 // (v14g) ONE body, a runtime loop over batches of S1B chunks per row (v14c-f: 4 template copies, 10.3K SASS of cold code
 // in c1mega's module; rows up to 132 x 256 x S1B keys take one batch, LMAX two)
-constexpr int S1B = 4;
+constexpr int S1B = (NRM > 4 ? 2 : 4);
 __device__ __noinline__ void ds_stage1(const IdxArgs& a, int so, const int (&ne)[NRM], const int (&nbk)[NRM], unsigned smask,
                                        unsigned bmask, int c, int tid, unsigned long long* st = nullptr) {
   int* sd = sptr<int>(so + SC_DS);
@@ -1122,10 +1126,12 @@ __device__ __noinline__ void ds_stage1(const IdxArgs& a, int so, const int (&ne)
     }
   };
   loads(0);
-  if ((qm >> w) & 1u) {   // warp w: row w's digit (w < 4: select, K = 512; else candidate, K = 2,048)
-    const int fo = w < NRM ? DS_H + w * DBINS : DS_HB + (w - NRM) * DBINS;
-    const GF f = gfind(a.dsc + fo, ds_co(a.dsc, fo), w < NRM ? TOPK : CAND_K, lane);
-    if (lane == 0) sd[SD_D1 + w] = f.d, sd[SD_AB1 + w] = f.ab;
+  for (int q = w; q < 2 * NRM; q += CTH / 32) {   // warp w: row q's digit (q < NRM: select, K = 512; else candidate, K = 2,048)
+    if ((qm >> q) & 1u) {
+      const int fo = q < NRM ? DS_H + q * DBINS : DS_HB + (q - NRM) * DBINS;
+      const GF f = gfind(a.dsc + fo, ds_co(a.dsc, fo), q < NRM ? TOPK : CAND_K, lane);
+      if (lane == 0) sd[SD_D1 + q] = f.d, sd[SD_AB1 + q] = f.ab;
+    }
   }
   cbar();
   sstamp(st, 0, tid);
@@ -1222,8 +1228,8 @@ __device__ __forceinline__ bool ds_pick2(const IdxArgs& a, int so, int q, int K,
   const int C = sd[SD_S2 + 3], A = ab1 + sd[SD_S2 + 1], G = sd[SD_S2 + 2];
   if (tid == 0) {   // (tests: list / group of the last call and per layer)
     const unsigned dv = (unsigned)min(C, 0xffff) | ((unsigned)min(G, 0xffff) << 16);
-    a.dsc[DS_C + 8 + q] = dv;
-    if (a.L >= 0 && a.L < 40) a.dsc[DS_DBG + (a.L >> 2) * 8 + q] = dv;
+    a.dsc[DS_C + 2 * NRM + q] = dv;
+    if (a.L >= 0 && a.L < 40) a.dsc[DS_DBG + (a.L >> 2) * (2 * NRM) + q] = dv;
   }
   if (C > DCAP || C < K || G > GMAX) return false;
   const uint32_t P22 = ((uint32_t)sd[SD_D1 + q] << DBITS) | (uint32_t)sd[SD_S2];
@@ -1410,8 +1416,8 @@ __device__ __noinline__ bool ds_pick2(const IdxArgs& a, int so, int q, int K, in
   const int C = sd[SD_S2 + 3], A = ab1 + sd[SD_S2 + 1], G = sd[SD_S2 + 2];
   if (tid == 0) {   // (tests: list / group of the last call and per layer)
     const unsigned dv = (unsigned)min(C, 0xffff) | ((unsigned)min(G, 0xffff) << 16);
-    a.dsc[DS_C + 8 + q] = dv;
-    if (a.L >= 0 && a.L < 40) a.dsc[DS_DBG + (a.L >> 2) * 8 + q] = dv;
+    a.dsc[DS_C + 2 * NRM + q] = dv;
+    if (a.L >= 0 && a.L < 40) a.dsc[DS_DBG + (a.L >> 2) * (2 * NRM) + q] = dv;
   }
   if (C > DCAP || C < K || G > GMAX) return false;
   const uint32_t P22 = ((uint32_t)sd[SD_D1 + q] << DBITS) | (uint32_t)sd[SD_S2];
@@ -1577,7 +1583,12 @@ constexpr int XS_T0 = 0, XS_SC = 16384, XS_Q = 17408, XS_W = XS_Q + QIMG;
 // the q quant's inputs, staged 4 rows at a time before the key tiles arrive: local rows 0, 1 (bf16, 8 KB each) at XS_T0,
 // local rows 2, 3 at XS_QS, weights_proj [NRM][32] bf16 at XS_WB, the rows' cos / sin (NRM x 64 fp32) at XS_CS
 constexpr int XS_QS = XS_W + NRM * 128, XS_WB = XS_QS + 16384, XS_CS = XS_WB + NRM * 64;
-constexpr int XS_MB = (NRM <= 4 ? 63736 : ((XS_CS + NRM * 256 + 15) & ~15));
+constexpr int XS_HE = XS_QS, XS_HBK = (NRM <= 4 ? XS_CS + 1024 : XS_HE + NRM * DBINS * 2);
+constexpr int XS_MB_N_ = ((SC_DS + SD_N * 4 > XS_CS + NRM * 256 ? SC_DS + SD_N * 4 : XS_CS + NRM * 256) >
+                          XS_HBK + NRM * DBINS
+                              ? (SC_DS + SD_N * 4 > XS_CS + NRM * 256 ? SC_DS + SD_N * 4 : XS_CS + NRM * 256)
+                              : XS_HBK + NRM * DBINS);
+constexpr int XS_MB = (NRM <= 4 ? 63736 : ((XS_MB_N_ + 15) & ~15));
 constexpr int XS_BYTES = XS_MB + 8;
 static_assert(XS_W + NRM * 128 <= XS_MB && SC_BYTES <= XS_MB && XS_CS + NRM * 256 <= XS_MB, "x4 scratch");
 
@@ -1683,10 +1694,16 @@ __device__ __forceinline__ void fence_acq() { asm volatile("fence.acq_rel.gpu;" 
 // only where a warp polls NEXT TO computing warps (the push warp's pushwait / rowwait, E0's xready)
 __device__ __forceinline__ void ix_spin(const unsigned* cnt, int k, unsigned target, int tid) {
   if (tid == 0) {
+#ifdef C1M_SPIN_RLX
+    while ((int)(ld_rlx(cnt + k) - target) < 0) {
+    }
+    fence_acq();
+#else
     unsigned v;
     do {
       asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(cnt + k) : "memory");
     } while ((int)(v - target) < 0);
+#endif
   }
   cbar();
 }
@@ -2209,13 +2226,15 @@ __device__ void x3b_quant(const IxLayer& L, int so, int tid, int grp = 0) {
 constexpr int UNW = 1024;                                      // rows up to 32,768 blocks (LMAX positions)
 constexpr int XS_UB = 0, XS_UP = XS_UB + NRM * UNW * 4;        // bitmaps [NRM][UNW], prefixes [5][UNW + 1] (entry only)
 constexpr int XS_UM = XS_CS + 1024, UM_T = 8;                  // map: 8 local tiles (T <= 1,024: <= 4 rounds)
-constexpr int XS_HE = XS_QS, XS_HBK = XS_CS + 1024;            // v14 stage-0 histograms: elements (16 KB, after the q
-                                                               // quant), block maxima (8 KB, layer 20 only)
-#ifndef C1IDX_NO_V14
-static_assert(NRM == 4, "v14 union tiles require NRM == 4; define C1IDX_NO_V14 for NRM > 4");
+#if !defined(C1IDX_NO_V14) && !defined(C1IDX_NO_UNI)
+static_assert(NRM == 4, "v14 union tiles require NRM == 4; define C1IDX_NO_UNI or C1IDX_NO_V14 for NRM > 4");
 static_assert(SC_DS + SD_N * 4 <= XS_MB && SC_LKEY % 8 == 0 && XS_HE % 16 == 0 && XS_HBK % 16 == 0 && XS_UP + 5 * (UNW + 1) * 4 <= XS_CS && XS_UM + UM_T * 8 * 5 * 4 <= XS_MB && XS_HE + 16384 <= XS_WB &&
                   XS_HBK + 8192 <= XS_MB && UM_T * 8 * 5 + 2 <= UMC_W,
               "v14 scratch");
+#elif !defined(C1IDX_NO_V14) && !defined(C1IDX_NO_DS)
+static_assert(SC_DS + SD_N * 4 <= XS_MB && SC_LKEY % 8 == 0 && XS_HE % 16 == 0 && XS_HBK % 16 == 0 &&
+                  XS_HE + NRM * DBINS * 2 <= XS_HBK && XS_CS + NRM * 256 <= XS_HBK && XS_HBK + NRM * DBINS <= XS_MB,
+              "v14ds NRM>4 scratch");
 #endif
 __device__ __noinline__ int ub_build(const IdxArgs& a, int so, int NR, int nbmax, int c, int tid) {
   char* scr = sptr<char>(so);
@@ -2334,7 +2353,7 @@ __device__ void x45(const IxLayer& L, int so, unsigned icall, int c, int tid, un
     T = tr0[NRM];
   }
   // (C1IDX_NO_V14: v14's union tiles and distributed selection compiled out: v13's paths and code, the same results)
-#ifdef C1IDX_NO_V14
+#if defined(C1IDX_NO_V14) || defined(C1IDX_NO_UNI)
   constexpr bool v14 = false;
 #else
   constexpr bool v14 = true;

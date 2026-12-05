@@ -110,6 +110,16 @@ static_assert(NE % 32 == 0 && NE <= 1024 && TOPK >= 1 && TOPK <= 8 && NRM >= 4 &
 #endif
 #ifdef C1M_XN
 constexpr int NCW = C1M_NCW, CTH = NCW * 32, NCWX = NCW + C1M_XN, XTH = NCWX * 32, THR = CTH + 64 + C1M_XN * 32;
+#elif defined(C1M_WGREG)
+static_assert(C1M_NCW == 8, "C1M_WGREG: 2 consumer warpgroups (NCW=8) + 1 producer/push warpgroup (THR=384)");
+#ifndef C1M_WGREG_C
+#define C1M_WGREG_C 208
+#endif
+#ifndef C1M_WGREG_P
+#define C1M_WGREG_P 88
+#endif
+static_assert(2 * C1M_WGREG_C + C1M_WGREG_P <= 504, "C1M_WGREG: must fit inside 384*168 CTA register pool (2*C+P <= 504)");
+constexpr int NCW = C1M_NCW, CTH = NCW * 32, NCWX = NCW, XTH = CTH, THR = CTH + 128;   // 384 thr: WG0/1 consumers (C regs), WG2 prod/push (P regs)
 #else
 constexpr int NCW = C1M_NCW, CTH = NCW * 32, NCWX = NCW, XTH = CTH, THR = CTH + 64;   // consumer warps, producer, KV push
 #endif
@@ -725,44 +735,54 @@ __device__ __forceinline__ void qgmma8_sw64(float (&d)[4], const unsigned (&a)[4
                : "=&f"(d[0]), "=&f"(d[1]), "=&f"(d[2]), "=&f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(dlo));
 }
-static __device__ __noinline__ void fimage_qgmma_fn(char* imgp, uint8_t* tmp, const int* pv, int NR, int tid) {
+constexpr int IMG_Q_OFF = 41472;   // 81 * 512 B: 4 * IMS (41216) <= IMG_Q_OFF and IMG_Q_OFF + 40960 == NRM * IMS (82432)
+static __device__ __forceinline__ void fimage_qgmma_fn(char* imgp, const int* pv, int NR, int tid) {
+  static_assert(CTH == 256 && NRM == 8 && 4 * IMS <= IMG_Q_OFF && IMG_Q_OFF + 80 * 512 <= NRM * IMS, "fimage_qgmma_fn");
+  const int w = tid >> 5, lane = tid & 31, r4 = w >> 1, h = w & 1;
+  const int bo = ((lane & 4) << 3) + ((lane & 3) << 2);
+  const int base_sl = h * 2048 + (lane >> 3) * 512;
+  char* const dst = imgp + IMG_Q_OFF;
+  // Pass 1: read rows 4..7 from imgp[4*IMS..8*IMS) into 10 uint2 regs (0 spills)
+  const int n_hi = 4 + r4;
+  const bool act_hi = n_hi < NR;
+  const float sc_hi = act_hi ? pow2i(pv[n_hi] - 6) : 0.f;
+  const char* const p_hi = imgp + n_hi * IMS;
   uint2 re[10];
 #pragma unroll
   for (int iter = 0; iter < 10; ++iter) {
-    const int i = tid + 256 * iter;
-    const int n = i / 320, c8 = i % 320, k0 = 8 * c8;
     uint2 e8 = make_uint2(0u, 0u);
-    if (n < NR) {
-      const uint4 v = *(const uint4*)(imgp + n * IMS + 16 * c8);
-      e8 = p8_e4m3(v, pow2i(pv[n] - 6));
-    }
-    const int sl = k0 >> 6, bo = (k0 & 32) + ((k0 & 31) >> 1);
-    *(uint32_t*)(tmp + sl * 512 + sw64(n, bo)) = e8.x;
-    *(uint32_t*)(tmp + sl * 512 + sw64(n, bo + 16)) = e8.y;
-  }
-#pragma unroll
-  for (int iter = 0; iter < 10; ++iter) {
-    const int i = tid + 256 * iter;
-    const int n = i / 320, c8 = 320 + (i % 320);
-    uint2 e8 = make_uint2(0u, 0u);
-    if (n < NR) {
-      const uint4 v = *(const uint4*)(imgp + n * IMS + 16 * c8);
-      e8 = p8_e4m3(v, pow2i(pv[n] - 6));
+    if (act_hi) {
+      const uint4 v = *(const uint4*)(p_hi + 16 * (64 * iter + 32 * h + lane));
+      e8 = p8_e4m3(v, sc_hi);
     }
     re[iter] = e8;
   }
   asm volatile("bar.sync 1, 256;" ::: "memory");
-  for (int j = tid; j < 20480 / 16; j += 256)
-    *(uint4*)(imgp + 16 * j) = *(const uint4*)(tmp + 16 * j);
+  // imgp[IMG_Q_OFF..NRM*IMS) is now free; write rows 4..7 SW64 e4m3 directly
+  const int off0_hi = base_sl + sw64(n_hi, bo);
+  const int off1_hi = base_sl + sw64(n_hi, bo + 16);
 #pragma unroll
   for (int iter = 0; iter < 10; ++iter) {
-    const int i = tid + 256 * iter;
-    const int n = i / 320, c8 = 320 + (i % 320), k0 = 8 * c8;
-    const int sl = k0 >> 6, bo = (k0 & 32) + ((k0 & 31) >> 1);
-    *(uint32_t*)(imgp + sl * 512 + sw64(n, bo)) = re[iter].x;
-    *(uint32_t*)(imgp + sl * 512 + sw64(n, bo + 16)) = re[iter].y;
+    *(uint32_t*)(dst + iter * 4096 + off0_hi) = re[iter].x;
+    *(uint32_t*)(dst + iter * 4096 + off1_hi) = re[iter].y;
   }
-  asm volatile("bar.sync 1, 256;" ::: "memory");
+  // Pass 2: read rows 0..3 from disjoint imgp[0..4*IMS) and stream SW64 e4m3 directly to dst (no 2nd barrier)
+  const int n_lo = r4;
+  const bool act_lo = n_lo < NR;
+  const float sc_lo = act_lo ? pow2i(pv[n_lo] - 6) : 0.f;
+  const char* const p_lo = imgp + n_lo * IMS;
+  const int off0_lo = base_sl + sw64(n_lo, bo);
+  const int off1_lo = base_sl + sw64(n_lo, bo + 16);
+#pragma unroll
+  for (int iter = 0; iter < 10; ++iter) {
+    uint2 e8 = make_uint2(0u, 0u);
+    if (act_lo) {
+      const uint4 v = *(const uint4*)(p_lo + 16 * (64 * iter + 32 * h + lane));
+      e8 = p8_e4m3(v, sc_lo);
+    }
+    *(uint32_t*)(dst + iter * 4096 + off0_lo) = e8.x;
+    *(uint32_t*)(dst + iter * 4096 + off1_lo) = e8.y;
+  }
 }
 #endif
 
@@ -1136,6 +1156,10 @@ __device__ __forceinline__ bool kv_rec(const A& a, int n, int j, const uint8_t*&
 struct Smem {
   alignas(16) unsigned long long full[NSMAX], empty[NSMAX], route;
   alignas(16) float red[NCW * 2 * 32 * 4];
+  static constexpr int M3W = (WIN + 31) / 32;
+#ifndef C1M_INS_OLD
+  static_assert(C1M_WIN <= 256 && M3W <= C1M_NCW, "the new insert path needs WIN <= 256");
+#endif
   union {
     struct {
       alignas(16) bf16 Ybf[NRM][TOPK][48];
@@ -1147,6 +1171,16 @@ struct Smem {
       alignas(16) bf16 ybf[NRM][48];
       alignas(16) bf16 qt[NRM][64];      // q_b staging (4 tiles)
       alignas(16) bf16 ot[16][32];       // attention combine staging (16 heads x 32 dims)
+#ifdef C1M_ATT_FAST
+      long long uoff[AK][2];             // (attention fast path) the CTA's first unit's records: data / scale offsets (-1: none)
+      const uint8_t* uoffb[AK];          //   and base pointers; set by the layer-start KV prefetch (dead after A6)
+#endif
+      union {
+        int m3w[M3W][NRM];               // (new insert path) per warp 0..M3W-1 (dead after A4)
+#if defined(C1S_RT1T) || defined(C1M_RT1)
+        alignas(16) float rt2[4][NRM];   // (C1M_RT1/C1S_RT1T) warps 0-3's partial sums of CTA's 3rd router row (before Ybf)
+#endif
+      };
     };
   };
   union {
@@ -1155,9 +1189,6 @@ struct Smem {
   };
   alignas(16) float wmax[NCW][NRM];
   alignas(16) float rr[NRM];
-#if defined(C1S_RT1T) || defined(C1M_RT1)
-  alignas(16) float rt2[4][NRM];     // (C1M_RT1/C1S_RT1T) warps 0-3's partial sums of the CTA's third router row
-#endif
 #ifdef C1M_RKS
   alignas(16) float fsl[NRM][48];    // (C1M_RKS) this CTA's columns of the normalized f rows
 #endif
@@ -1173,25 +1204,20 @@ struct Smem {
   alignas(16) int ids[NRM][TOPK];
   alignas(16) float wts[NRM][TOPK];
   int nexp, ticket;
-  alignas(16) int xid[MAXX];
+  alignas(16) int16_t xid[MAXX];
+#ifndef C1M_QGMMA
   alignas(16) float xw[MAXX][NRM];
-  alignas(16) int xk[MAXX][NRM];
+#endif
+  alignas(16) int8_t xk[MAXX][NRM];
   unsigned bm[NEW], bpre[NEW];       // chosen-expert bitmap (NE bits) and its word prefix counts
   alignas(16) Args args;             // consumers: this layer's arguments
 #ifdef C1M_INS_OLD
   int m3j[NRM];                      // mode 3: the window index of the new record in each row (-1: none)
 #endif
-  static constexpr int M3W = (WIN + 31) / 32;
-  int m3w[M3W][NRM];                   // (new insert path) per warp 0..M3W-1: its first window entry holding the new slot
-#ifndef C1M_INS_OLD
-  static_assert(C1M_WIN <= 256 && M3W <= C1M_NCW, "the new insert path needs WIN <= 256");
+#if defined(C1M_X16) || defined(C1M_XN)
+  long long xit;                     // (C1M_X16 / C1M_XN) the ring position the base warps hand to extra warps at C1M_XENTER
 #endif
-  long long xit;                     // (C1M_X16) the ring position the base warps hand to warps 10-17 at C1M_XENTER
   alignas(16) bf16 xinb[NRM][48];    // this CTA's columns of the layer's moe_out: the next layer's A1 input
-#ifdef C1M_ATT_FAST
-  long long uoff[AK][2];             // (attention fast path) the CTA's first unit's records: data / scale offsets (-1: none)
-  const uint8_t* uoffb[AK];          //   and base pointers; set by the layer-start KV prefetch
-#endif
 #ifdef C1S_OGMC
   alignas(8) unsigned long long ogmb;   // the og multicast's mbarrier: one phase per wo_a layer
   unsigned ogph;                        //   its current parity
@@ -1217,6 +1243,142 @@ struct LayCfg {
 #undef C1M_HOOK
 #ifdef C1M_MOE_DEFS
 #include C1M_MOE_DEFS
+#endif
+
+#if defined(C1M_CPUSH) && defined(C1M_HAS_PHASES)
+// R11: out-of-line 256-thread consumer top-k NVLink push (0 extra registers in k_layer; 1x kv_rec per record via SMEM)
+__device__ __noinline__ void cpush_fn(int s_so, int img_so, int c, int tid, int w, int NR, int rank, unsigned ncall) {
+  Smem& S = *c1ix::sptr<Smem>(s_so);
+  const Args& a = S.args;
+  char* const tmp = c1ix::sptr<char>(img_so);
+  if (w == 0) c1ixg::pushwait(a.ix, c, ncall);
+  cbar();
+  const int nj = KVR - WIN, nrec = (NR * nj - c + NCTA - 1) / NCTA;
+  const uint8_t** const sb = reinterpret_cast<const uint8_t**>(tmp);
+  long long* const sd = reinterpret_cast<long long*>(tmp + 256);
+  long long* const ssc = reinterpret_cast<long long*>(tmp + 512);
+  unsigned char* const sv = reinterpret_cast<unsigned char*>(tmp + 768);
+  auto push_p = [rank](int p) -> bool {
+#ifdef C1M_OWNSTG
+    (void)p; (void)rank; return true;
+#else
+    return p != rank;
+#endif
+  };
+  if (tid < nrec) {
+    const int rr = c + NCTA * tid, n = rr / nj, j = WIN + rr % nj;
+    const uint8_t* b = nullptr;
+    long long d = 0, sc = 0;
+    const bool v = kv_rec(a, n, j, b, d, sc);
+    sb[tid] = b, sd[tid] = d, ssc[tid] = sc, sv[tid] = v ? 1 : 0;
+    const long long rk = (long long)n * KVR + j;
+#pragma unroll
+    for (int p = 0; p < W; ++p)
+      if (push_p(p)) a.stg[p][STG_V + rk] = v ? 1 : 0;
+  }
+  cbar();
+  for (int t = tid; t < nrec * 37; t += CTH) {
+    const int k = t / 37, q = t % 37;
+    if (!sv[k]) continue;
+    const int rr = c + NCTA * k, n = rr / nj, j = WIN + rr % nj;
+    const long long rk = (long long)n * KVR + j;
+    const uint8_t* const b = sb[k];
+    if (q < 36) {
+      const uint4 x = __ldcg((const uint4*)(b + sd[k]) + q);
+#pragma unroll
+      for (int p = 0; p < W; ++p)
+        if (push_p(p)) *((uint4*)(a.stg[p] + rk * STG_R) + q) = x;
+    } else {
+      const uint2 x = __ldcg((const uint2*)(b + ssc[k]));
+#pragma unroll
+      for (int p = 0; p < W; ++p)
+        if (push_p(p)) *(uint2*)(a.stg[p] + rk * STG_R + 576) = x;
+    }
+  }
+  __threadfence_system();
+  cbar();
+  if (tid == 0) *(volatile unsigned*)&S.cpush = ncall;
+}
+#endif
+
+#if defined(C1M_PDD) && defined(C1M_HAS_PHASES)
+// R11: out-of-line PDD dedupe helper so k_layer keeps zero extra register pressure under C1M_WGREG (208 regs).
+__device__ __noinline__ void pdd_dedupe_fn(int s_so, int img_so, int c, int tid, int w, int NR, unsigned ncall) {
+  Smem& S = *c1ix::sptr<Smem>(s_so);
+  const Args& a = S.args;
+  char* const imgp = c1ix::sptr<char>(img_so);
+  constexpr int PHT = (NRM * TKA > 3072 ? 8192 : 4096), PHT_SH = (PHT == 8192 ? 19 : 20);
+  constexpr int NE_ = NRM * TKA, PE = (NE_ + CTH - 1) / CTH;
+  unsigned* const hk = reinterpret_cast<unsigned*>(imgp);                    // [PHT] slot + 1 (0: empty)
+  unsigned* const hv = hk + PHT;                                             // [PHT] smallest staging slot
+  int* const hx = reinterpret_cast<int*>(hv + PHT);                          // [NRM * TKA] the rows' slots (-1: none)
+  unsigned short* const hm = reinterpret_cast<unsigned short*>(hx + NE_);    // [NRM * TKA] first-occurrence slots
+  static_assert(2 * PHT * 4 + NE_ * 6 <= NRM * IMS + LayCfg<true>::ATTX, "C1M_PDD: hash in the attention scratch");
+  if (w == 0) c1ixg::pushwait(a.ix, c, ncall);   // (the selection is complete: ti / tl final; a whole warp)
+  for (int i = tid; i < PHT; i += CTH) hk[i] = 0u, hv[i] = 0xffffffffu;
+  cbar();   // (warp 0's pushwait -> every warp: ti / tl are read only after it)
+  {   // the rows' slots into SMEM (loads first: one L2 round; short-lived registers)
+    int v_[PE];
+#pragma unroll
+    for (int q = 0; q < PE; ++q) {
+      const int e = tid + CTH * q, n = e / TKA, jj = e % TKA;
+      v_[q] = (e < NE_ && n < NR && jj < __ldcg(a.tl + n)) ? __ldcg(a.ti + (size_t)n * a.ti_rs + jj) : -1;
+    }
+#pragma unroll
+    for (int q = 0; q < PE; ++q)
+      if (tid + CTH * q < NE_) hx[tid + CTH * q] = v_[q];
+  }
+  cbar();   // (the table is initialized, the slots staged)
+#pragma unroll 1
+  for (int e = tid; e < NE_; e += CTH) {
+    const int ix = hx[e];
+    if (ix < 0) continue;
+    const unsigned key = (unsigned)ix + 1u, rk = (unsigned)((e / TKA) * KVR + WIN + e % TKA);
+    unsigned h = (key * 2654435761u) >> PHT_SH;
+    while (true) {
+      const unsigned old = atomicCAS(hk + h, 0u, key);
+      if (old == 0u || old == key) {
+        atomicMin(hv + h, rk);
+        break;
+      }
+      h = (h + 1) & (PHT - 1);
+    }
+  }
+  cbar();
+#pragma unroll 1
+  for (int e = tid; e < NE_; e += CTH) {
+    const int ix = hx[e];
+    unsigned short m = 0xffffu;
+    if (ix >= 0) {
+      const unsigned key = (unsigned)ix + 1u;
+      unsigned h = (key * 2654435761u) >> PHT_SH;
+      while (hk[h] != key) h = (h + 1) & (PHT - 1);
+      m = (unsigned short)hv[h];
+    }
+    hm[e] = m;
+  }
+  cbar();
+  const int nrec = (NR * TKA - c + NCTA - 1) / NCTA;   // this CTA's records rr = c + NCTA k (the push warp's order)
+  static_assert((NRM * TKA + NCTA - 1) / NCTA <= 32, "C1M_PDD: S.pdd");
+  if (tid < nrec) {
+    const int rr = c + NCTA * tid, n = rr / TKA, jj = rr % TKA;
+    const unsigned short m = hm[rr];
+    S.pdd[tid] = m;
+#pragma unroll
+    for (int p = 0; p < W; ++p) *((unsigned short*)(a.stg[p] + STG_M) + n * KVR + WIN + jj) = m;
+  }
+  if (tid < AK && c < NR * ANCH) {   // this CTA's own unit: read through umap on the regular layers after this one
+    const int n = c / ANCH, j = (c % ANCH) * AK + tid;
+    S.umap[tid] = j < WIN ? (unsigned short)(n * KVR + j) : (j < KVR ? hm[n * TKA + j - WIN] : (unsigned short)0xffffu);
+  }
+  __threadfence_system();   // (the map entries reach every GPU before the push warp's release of this CTA's push)
+  cbar();                   // (also: hm / the table are read; the units may reuse the scratch)
+  if (tid == 0) {
+    S.umode = 1;
+    __threadfence_block();
+    *(volatile unsigned*)&S.cpush = ncall;
+  }
+}
 #endif
 
 // ============================================================================================== consumer layer body
@@ -1764,8 +1926,8 @@ __device__ __forceinline__ void cons_layer(const Args* __restrict__ al, const in
       const int NHG = AMODE(a) == 1 ? 4 : 1;
       for (int u = c; attend && u < NR * NHG * ANCH; u += NCTA) {
         const int n = u / (NHG * ANCH), ch = u % ANCH;
-        if (tid < AK * 5) {   // 32 keys x 5 lines (576 B data) + the scale row
-          const int k = tid / 5, ln = tid % 5, j = ch * AK + k;
+        for (int ii = tid; ii < AK * 5; ii += CTH) {   // AK keys x 5 lines (576 B data) + the scale row
+          const int k = ii / 5, ln = ii % 5, j = ch * AK + k;
           int idx = -1;
           const uint8_t* b = nullptr;
           int sh = 0;
@@ -1823,6 +1985,9 @@ if constexpr (HX) {
 #else
 #ifdef C1M_ROWP_OLD
     rnorm(a.ssp_a, a.ain, a.anw, a.aout);
+#elif defined(C1IDX_X1EARLY)
+    // R11: X1EARLY reads natural bf16 directly from SMEM img (never L.ain/a.aout); skip 3.28 MB/step dead global stores
+    rnorm(a.ssp_a, a.ain, a.anw, B16(a, wqkv16, 0) ? nullptr : a.aout, !B16(a, wqkv16, 0), true);
 #else
     rnorm(a.ssp_a, a.ain, a.anw, a.aout, !B16(a, wqkv16, 0), true);   // (hook 3 reads A4's S.pv, not A2's)
 #endif
@@ -2296,11 +2461,12 @@ if constexpr (HX) {
 #endif
       {
         const uint8_t* rec0 = b + (long long)(n * KVR + ch * AK) * STG_R;
-        for (int i = tid; i < AK * (STG_R / 16); i += CTH)
+        const int nk_u = (ch * AK + AK <= KVR) ? AK : (KVR - ch * AK);
+        for (int i = tid; i < nk_u * (STG_R / 16); i += CTH)
           asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(stg_s + 16 * i), "l"(rec0 + 16 * i) : "memory");
         asm volatile("cp.async.commit_group;" ::: "memory");
         if (tid < AK) {
-          const bool ok_ = __ldcg(b + STG_V + n * KVR + ch * AK + tid) != 0;
+          const bool ok_ = (ch * AK + tid < KVR) && (__ldcg(b + STG_V + n * KVR + ch * AK + tid) != 0);
           if constexpr (uok_tail) uok[tid] = ok_ ? 1u : 0u;
           else soff[2 * tid] = ok_ ? 0 : -1;   // (the softmax's key mask)
         }
@@ -2357,41 +2523,11 @@ if constexpr (HX) {
     // ---- A6 attention (this GPU's 16 heads, local KV): units (row, chunk of AK keys), then combines (row, 32 dims)
     waitc(C_QB, 132u * ncall);
     stamp(18);
-#ifdef C1M_CPUSH
-    // the owner's index layers: the consumer warps push this CTA's records of the NEW top-k (j >= WIN; the
-    // push warp's top-k pass, 3 serial batches on one warp, ~18-21 us after the selection) right after the selection, 256
-    // threads; then the push warp only counts the arrivals. The owner's own units read the pools: not delayed by it
-    if (hxl && AMODE(a) == 3 && rank == a.owner && a.ix != nullptr && a.push_topk) {
-      if (w == 0) c1ixg::pushwait(a.ix, c, ncall);   // (the push warp's hook 5, a whole warp: it ends with __syncwarp)
-      cbar();
-      const int nj = KVR - WIN, nrec = (NR * nj - c + NCTA - 1) / NCTA;
-      for (int t = tid; t < nrec * 37; t += CTH) {
-        const int k = t / 37, q = t % 37, rr = c + NCTA * k, n = rr / nj, j = WIN + rr % nj;
-        const long long rk = (long long)n * KVR + j;
-        const uint8_t* b = nullptr;
-        long long d = 0, sc = 0;
-        const bool v = kv_rec(a, n, j, b, d, sc);
-        if (q == 0)
-#pragma unroll
-          for (int p = 0; p < W; ++p)
-            if (C1M_PUSH_DATA(p, hxl)) a.stg[p][STG_V + rk] = v ? 1 : 0;
-        if (v) {
-          if (q < 36) {
-            const uint4 x = __ldcg((const uint4*)(b + d) + q);
-#pragma unroll
-            for (int p = 0; p < W; ++p)
-              if (C1M_PUSH_DATA(p, hxl)) *((uint4*)(a.stg[p] + rk * STG_R) + q) = x;
-          } else {
-            const uint2 x = __ldcg((const uint2*)(b + sc));
-#pragma unroll
-            for (int p = 0; p < W; ++p)
-              if (C1M_PUSH_DATA(p, hxl)) *(uint2*)(a.stg[p] + rk * STG_R + 576) = x;
-          }
-        }
+#if defined(C1M_CPUSH) && defined(C1M_HAS_PHASES)
+    if constexpr (HX) {
+      if (AMODE(a) == 3 && rank == a.owner && a.ix != nullptr && a.push_topk) {
+        cpush_fn(c1ix::soff(&S), c1ix::soff(imgp), c, tid, w, NR, rank, ncall);
       }
-      __threadfence_system();
-      cbar();
-      if (tid == 0) *(volatile unsigned*)&S.cpush = ncall;   // (the push warp's fence + arrivals follow)
     }
 #endif
 #ifdef C1M_PDD
@@ -2405,77 +2541,9 @@ if constexpr (HX) {
     if constexpr (HX) {   // (phase layers only: cons_ix's instantiation; the regular layers' body stays as it was)
       const bool pdd_l = AMODE(a) == 3 && a.ix != nullptr && a.push_topk;
       if (pdd_l && rank == a.owner) {
-        constexpr int PHT = (NRM * TKA > 3072 ? 8192 : 4096), PHT_SH = (PHT == 8192 ? 19 : 20);
-        constexpr int NE_ = NRM * TKA, PE = (NE_ + CTH - 1) / CTH;
-        unsigned* const hk = reinterpret_cast<unsigned*>(imgp);                    // [PHT] slot + 1 (0: empty)
-        unsigned* const hv = hk + PHT;                                             // [PHT] smallest staging slot
-        int* const hx = reinterpret_cast<int*>(hv + PHT);                          // [NRM * TKA] the rows' slots (-1: none)
-        unsigned short* const hm = reinterpret_cast<unsigned short*>(hx + NE_);    // [NRM * TKA] first-occurrence slots
-        static_assert(2 * PHT * 4 + NE_ * 6 <= NRM * IMS + ATTX, "C1M_PDD: hash in the attention scratch");
-        if (w == 0) c1ixg::pushwait(a.ix, c, ncall);   // (the selection is complete: ti / tl final; a whole warp)
-        for (int i = tid; i < PHT; i += CTH) hk[i] = 0u, hv[i] = 0xffffffffu;
-        cbar();   // (warp 0's pushwait -> every warp: ti / tl are read only after it)
-        {   // the rows' slots into SMEM (loads first: one L2 round; short-lived registers)
-          int v_[PE];
-#pragma unroll
-          for (int q = 0; q < PE; ++q) {
-            const int e = tid + CTH * q, n = e / TKA, jj = e % TKA;
-            v_[q] = (e < NE_ && n < NR && jj < __ldcg(a.tl + n)) ? __ldcg(a.ti + (size_t)n * a.ti_rs + jj) : -1;
-          }
-#pragma unroll
-          for (int q = 0; q < PE; ++q)
-            if (tid + CTH * q < NE_) hx[tid + CTH * q] = v_[q];
-        }
-        cbar();   // (the table is initialized, the slots staged)
-#pragma unroll 1
-        for (int e = tid; e < NE_; e += CTH) {
-          const int ix = hx[e];
-          if (ix < 0) continue;
-          const unsigned key = (unsigned)ix + 1u, rk = (unsigned)((e / TKA) * KVR + WIN + e % TKA);
-          unsigned h = (key * 2654435761u) >> PHT_SH;
-          while (true) {
-            const unsigned old = atomicCAS(hk + h, 0u, key);
-            if (old == 0u || old == key) {
-              atomicMin(hv + h, rk);
-              break;
-            }
-            h = (h + 1) & (PHT - 1);
-          }
-        }
-        cbar();
-#pragma unroll 1
-        for (int e = tid; e < NE_; e += CTH) {
-          const int ix = hx[e];
-          unsigned short m = 0xffffu;
-          if (ix >= 0) {
-            const unsigned key = (unsigned)ix + 1u;
-            unsigned h = (key * 2654435761u) >> PHT_SH;
-            while (hk[h] != key) h = (h + 1) & (PHT - 1);
-            m = (unsigned short)hv[h];
-          }
-          hm[e] = m;
-        }
-        cbar();
-        const int nrec = (NR * TKA - c + NCTA - 1) / NCTA;   // this CTA's records rr = c + NCTA k (the push warp's order)
-        static_assert((NRM * TKA + NCTA - 1) / NCTA <= 32, "C1M_PDD: S.pdd");
-        if (tid < nrec) {
-          const int rr = c + NCTA * tid, n = rr / TKA, jj = rr % TKA;
-          const unsigned short m = hm[rr];
-          S.pdd[tid] = m;
-#pragma unroll
-          for (int p = 0; p < W; ++p) *((unsigned short*)(a.stg[p] + STG_M) + n * KVR + WIN + jj) = m;
-        }
-        if (tid < AK && c < NR * ANCH) {   // this CTA's own unit: read through umap on the regular layers after this one
-          const int n = c / ANCH, j = (c % ANCH) * AK + tid;
-          S.umap[tid] = j < WIN ? (unsigned short)(n * KVR + j) : (j < KVR ? hm[n * TKA + j - WIN] : (unsigned short)0xffffu);
-        }
-        __threadfence_system();   // (the map entries reach every GPU before the push warp's release of this CTA's push)
-        cbar();                   // (also: hm / the table are read; the units may reuse the scratch)
-        if (tid == 0) {
-          S.umode = 1;
-          __threadfence_block();
-          *(volatile unsigned*)&S.cpush = ncall;
-        }
+#ifdef C1M_HAS_PHASES
+        pdd_dedupe_fn(c1ix::soff(&S), c1ix::soff(imgp), c, tid, w, NR, ncall);
+#endif
       } else if (a.push_topk && tid == 0) {
         S.umode = 0;   // (a full top-k push: identity slots)
       }
@@ -2548,7 +2616,6 @@ if constexpr (HX) {
         // staged units: the records sit at fixed staging slots, so their loads go out with the validity
         // flags in ONE round trip (no address phase, no barrier before the keys); invalid keys are zeroed / masked as before
         const bool stf = staged;
-        static_assert(KVR % AK == 0, "C1M_STF: whole chunks of staging slots");
 #else
         constexpr bool stf = false;
 #endif
@@ -2601,8 +2668,8 @@ if constexpr (HX) {
           *(uint4*)&sq[aswz(h, 8 * cc)] = qv;
         }
         if (!stf) cbar();
-        if (!(uearly && u == c)) {  // keys: loads batched in 32-key blocks (bounds stack even when AK=64), then dequant into swizzled tile
-          constexpr int AKB = AK < 32 ? AK : 32;
+        if (!(uearly && u == c)) {  // keys: loads batched in <=32-key blocks (bounds stack even when AK=64), then dequant into swizzled tile
+          constexpr int AKB = (AK == 48) ? 24 : (AK < 32 ? AK : 32);
           constexpr int NT = (AKB * 36 + CTH - 1) / CTH;
           for (int kbase = 0; kbase < AK; kbase += AKB) {
             uint4 raw[NT];
@@ -2627,11 +2694,14 @@ if constexpr (HX) {
                   }
                   const long long d = (long long)sl_ * STG_R;
 #else
-                  const long long d = (long long)(n * KVR + ch * AK + k) * STG_R;
-                  okv[jq] = __ldcg(b + STG_V + n * KVR + ch * AK + k) != 0;
+                  const int j_ = ch * AK + k;
+                  if (j_ < KVR) {
+                    const long long d = (long long)(n * KVR + j_) * STG_R;
+                    okv[jq] = __ldcg(b + STG_V + n * KVR + j_) != 0;
+                    raw[jq] = cc < 28 ? __ldcg((const uint4*)(b + d) + cc) : __ldcg((const uint4*)(b + d + 448) + (cc - 28));
+                    if (cc < 28) ev[jq] = __ldcg(b + d + 576 + (cc >> 2));
+                  }
 #endif
-                  raw[jq] = cc < 28 ? __ldcg((const uint4*)(b + d) + cc) : __ldcg((const uint4*)(b + d + 448) + (cc - 28));
-                  if (cc < 28) ev[jq] = __ldcg(b + d + 576 + (cc >> 2));
                 } else {
                   const long long d = soff[2 * k];
                   okv[jq] = d >= 0;
@@ -2802,35 +2872,63 @@ if constexpr (HX) {
 #if !defined(C1M_TS) && !defined(C1M_PSTAMP)
         if (u == c) stamp(41);
 #endif   // (timeline: unit loads + dequant done)
-        {  // S partials: warp w = key half w >> 2 (16 keys x NK32), dims 128 (w & 3) .. (reuses qa across NK32 key blocks)
-          static_assert(AK % 32 == 0, "S partials require AK multiple of 32");
-          constexpr int NK32 = AK / 32;
+        {  // S partials: warp w = key half w >> 2 (16 keys x NK32, or 24 keys when AK=48), dims 128 (w & 3) ..
+          static_assert(AK % 32 == 0 || AK == 48, "S partials: AK must be multiple of 32 or 48");
           const int kh = w >> 2, dg = w & 3;
-          float sv[2 * NK32][4] = {};
+          if constexpr (AK % 32 == 0) {
+            constexpr int NK32 = AK / 32;
+            float sv[2 * NK32][4] = {};
 #pragma unroll
-          for (int ks = 0; ks < 8; ++ks) {
-            const int d0 = 128 * dg + 16 * ks;
-            uint32_t qa[4];
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(qa[0]), "=r"(qa[1]), "=r"(qa[2]), "=r"(qa[3]) : "r"(su32(&sq[aswz(lane & 15, d0 + (lane >> 4) * 8)])));
+            for (int ks = 0; ks < 8; ++ks) {
+              const int d0 = 128 * dg + 16 * ks;
+              uint32_t qa[4];
+              asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                           : "=r"(qa[0]), "=r"(qa[1]), "=r"(qa[2]), "=r"(qa[3]) : "r"(su32(&sq[aswz(lane & 15, d0 + (lane >> 4) * 8)])));
 #pragma unroll
-            for (int k32 = 0; k32 < NK32; ++k32) {
+              for (int k32 = 0; k32 < NK32; ++k32) {
+                uint32_t kb[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(kb[0]), "=r"(kb[1]), "=r"(kb[2]), "=r"(kb[3])
+                             : "r"(su32(&sk[aswz(32 * k32 + 16 * kh + (lane & 7) + ((lane >> 4) << 3), d0 + ((lane >> 3) & 1) * 8)])));
+                hmma_bf16(sv[2 * k32], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+                hmma_bf16(sv[2 * k32 + 1], qa[0], qa[1], qa[2], qa[3], kb[2], kb[3]);
+              }
+            }
+#pragma unroll
+            for (int k32 = 0; k32 < NK32; ++k32)
+#pragma unroll
+              for (int ntl = 0; ntl < 2; ++ntl) {
+                const int k0 = 32 * k32 + 16 * kh + 8 * ntl + 2 * t4;
+                sred[(dg * 16 + g) * AK + k0] = sv[2 * k32 + ntl][0], sred[(dg * 16 + g) * AK + k0 + 1] = sv[2 * k32 + ntl][1];
+                sred[(dg * 16 + g + 8) * AK + k0] = sv[2 * k32 + ntl][2], sred[(dg * 16 + g + 8) * AK + k0 + 1] = sv[2 * k32 + ntl][3];
+              }
+          } else {
+            float sv[3][4] = {};
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+              const int d0 = 128 * dg + 16 * ks;
+              uint32_t qa[4];
+              asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                           : "=r"(qa[0]), "=r"(qa[1]), "=r"(qa[2]), "=r"(qa[3]) : "r"(su32(&sq[aswz(lane & 15, d0 + (lane >> 4) * 8)])));
               uint32_t kb[4];
               asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                            : "=r"(kb[0]), "=r"(kb[1]), "=r"(kb[2]), "=r"(kb[3])
-                           : "r"(su32(&sk[aswz(32 * k32 + 16 * kh + (lane & 7) + ((lane >> 4) << 3), d0 + ((lane >> 3) & 1) * 8)])));
-              hmma_bf16(sv[2 * k32], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
-              hmma_bf16(sv[2 * k32 + 1], qa[0], qa[1], qa[2], qa[3], kb[2], kb[3]);
+                           : "r"(su32(&sk[aswz(24 * kh + (lane & 7) + ((lane >> 4) << 3), d0 + ((lane >> 3) & 1) * 8)])));
+              hmma_bf16(sv[0], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+              hmma_bf16(sv[1], qa[0], qa[1], qa[2], qa[3], kb[2], kb[3]);
+              uint32_t kb2[2];
+              asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                           : "=r"(kb2[0]), "=r"(kb2[1])
+                           : "r"(su32(&sk[aswz(24 * kh + 16 + (lane & 7), d0 + ((lane >> 3) & 1) * 8)])));
+              hmma_bf16(sv[2], qa[0], qa[1], qa[2], qa[3], kb2[0], kb2[1]);
+            }
+#pragma unroll
+            for (int ntl = 0; ntl < 3; ++ntl) {
+              const int k0 = 24 * kh + 8 * ntl + 2 * t4;
+              sred[(dg * 16 + g) * AK + k0] = sv[ntl][0], sred[(dg * 16 + g) * AK + k0 + 1] = sv[ntl][1];
+              sred[(dg * 16 + g + 8) * AK + k0] = sv[ntl][2], sred[(dg * 16 + g + 8) * AK + k0 + 1] = sv[ntl][3];
             }
           }
-#pragma unroll
-          for (int k32 = 0; k32 < NK32; ++k32)
-#pragma unroll
-            for (int ntl = 0; ntl < 2; ++ntl) {
-              const int k0 = 32 * k32 + 16 * kh + 8 * ntl + 2 * t4;
-              sred[(dg * 16 + g) * AK + k0] = sv[2 * k32 + ntl][0], sred[(dg * 16 + g) * AK + k0 + 1] = sv[2 * k32 + ntl][1];
-              sred[(dg * 16 + g + 8) * AK + k0] = sv[2 * k32 + ntl][2], sred[(dg * 16 + g + 8) * AK + k0 + 1] = sv[2 * k32 + ntl][3];
-            }
         }
         cbar();
 #if !defined(C1M_TS) && !defined(C1M_PSTAMP)
@@ -3363,8 +3461,10 @@ if constexpr (HX) {
       const bf16 b0 = __float2bfloat16_rn(r.x), b1 = __float2bfloat16_rn(r.y), b2 = __float2bfloat16_rn(r.z),
                  b3 = __float2bfloat16_rn(r.w);
       S.ybf[n][4 * q] = b0, S.ybf[n][4 * q + 1] = b1, S.ybf[n][4 * q + 2] = b2, S.ybf[n][4 * q + 3] = b3;
+#ifndef C1M_NO_FOUT
       bf16* yo = a.y + (size_t)n * D + col0 + 4 * q;
       yo[0] = b0, yo[1] = b1, yo[2] = b2, yo[3] = b3;
+#endif
     }
 #ifdef C1S_GPF
     asm volatile("cp.async.wait_all;" ::: "memory");   // (the X staging, issued before the polls; the barrier publishes it)
@@ -3445,10 +3545,15 @@ if constexpr (HX) {
     rnorm(a.ssp, a.inb, a.nw, a.fout, true, true, true, 2);   // the full image (+ rowp, the engine's f copy)
   }
 #elif defined(C1M_FONE_H)
-#ifdef C1M_NWP
-  rnorm(a.ssp, a.inb, a.nw, a.fout, true, true, true);
+#ifdef C1M_NO_FOUT
+  bf16* const fout_dst = nullptr;
 #else
-  rnorm(a.ssp, a.inb, a.nw, a.fout, true, true);   // the f rows' engine copy written once per chunk by CTA
+  bf16* const fout_dst = a.fout;
+#endif
+#ifdef C1M_NWP
+  rnorm(a.ssp, a.inb, a.nw, fout_dst, true, true, true);
+#else
+  rnorm(a.ssp, a.inb, a.nw, fout_dst, true, true);   // the f rows' engine copy written once per chunk by CTA
 #endif
                                                    // c8 % 132, as A2's aout; CTA 0 no longer writes all 40 KB alone)
 #else
@@ -3692,7 +3797,7 @@ if constexpr (HX) {
   // f image: natural bf16 -> f16 x 2^p (or skipped here when C1M_QGMMA converts into SW64 after top-6)
   auto fimage = [&]() {
 #ifdef C1M_QGMMA
-    // C1M_QGMMA converts bf16 imgp -> SW64 e4m3 right after top-6 using ATTX as scratch
+    // C1M_QGMMA converts bf16 imgp -> SW64 e4m3 right after S.route (inside c1moe_qgmma_run) so TMA w13 starts immediately
 #elif defined(C1M_W4A8)
     for (int i = tid; i < NR * 640; i += CTH) {
       const int n = i / 640, c8 = i % 640;
@@ -3838,7 +3943,11 @@ if constexpr (HX) {
     cbar();
   }
 #if !defined(C1M_T6_OLD) && (C1M_NRM * C1M_TOPK <= 32)
+#ifdef C1M_QGMMA
+  if (tid < MAXX * NRM) S.xk[tid / NRM][tid % NRM] = -1;   // (read after 2 barriers)
+#else
   if (tid < MAXX * NRM) S.xw[tid / NRM][tid % NRM] = 0.f, S.xk[tid / NRM][tid % NRM] = -1;   // (read after 2 barriers)
+#endif
 #endif
   if (w < NR) {
     const int n = w;
@@ -3916,7 +4025,11 @@ if constexpr (HX) {
 #if defined(C1M_T6_OLD) || (C1M_NRM * C1M_TOPK > 32)   // (NRM 6: 36 picks > 32 lanes: the bitmap path, the same slots)
   // distinct experts in ascending order: a 384-bit bitmap, word prefix counts, slot = rank of the id among the chosen
   if (tid < NEW) S.bm[tid] = 0u;
+#ifdef C1M_QGMMA
+  for (int idx = tid; idx < MAXX * NRM; idx += CTH) S.xk[idx / NRM][idx % NRM] = -1;
+#else
   for (int idx = tid; idx < MAXX * NRM; idx += CTH) S.xw[idx / NRM][idx % NRM] = 0.f, S.xk[idx / NRM][idx % NRM] = -1;
+#endif
   cbar();
   if (tid < NR * TOPK) {
     const int e = S.ids[tid / TOPK][tid % TOPK];
@@ -3939,7 +4052,11 @@ if constexpr (HX) {
     const int n = tid / TOPK, r = tid % TOPK, e = S.ids[n][r];
     if ((unsigned)e < (unsigned)NE) {
       const int j = S.bpre[e >> 5] + __popc(S.bm[e >> 5] & ((1u << (e & 31)) - 1u));
+#ifdef C1M_QGMMA
+      S.xid[j] = e, S.xk[j][n] = r;
+#else
       S.xid[j] = e, S.xw[j][n] = S.wts[n][r], S.xk[j][n] = r;
+#endif
     } else {   // (guard: a no-pick has no slot; its routed output row is zero for the combine)
 #pragma unroll
       for (int q = 0; q < 48 / 8; ++q) *(uint4*)&S.Ybf[n][r][8 * q] = make_uint4(0u, 0u, 0u, 0u);
@@ -3982,7 +4099,11 @@ if constexpr (HX) {
       j += ((fm >> k) & 1u) && ek < e;
     }
     if (first) S.xid[j] = e;
+#ifdef C1M_QGMMA
+    if (vl) S.xk[j][n] = r;
+#else
     if (vl) S.xw[j][n] = S.wts[n][r], S.xk[j][n] = r;
+#endif
     const int nx = __popc(fm);
     if (lane == 0) S.nexp = nx;
     __syncwarp();
@@ -4254,6 +4375,11 @@ __global__ void __launch_bounds__(C1M_REGCAP_THREADS, 1) k_layer(const Args* __r
     tim0[0] = gtime(), tim0[NTS] = 0ull, tim0[2 * NTS] = 0ull, tim0[3 * NTS] = clock64();
 
   // number of router pieces / GEMM1 items of CTA c (items g = c + 132 i: g < 72 shared halves, then routed (slot, tile))
+#ifdef C1M_WGREG
+  if (w >= NCW) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(C1M_WGREG_P));
+    if (w >= NCW + 2) return;
+#endif
 if (w == NCW + 1) {   // the KV-push warp: attention mode 3, the owner's push of the rows' selected KV records
     if constexpr (FULL) {
       const int pl = lane;   // 0..31
@@ -4563,6 +4689,11 @@ if (w == NCW + 1) {   // the KV-push warp: attention mode 3, the owner's push of
     }   // layers
     return;
   }
+#ifdef C1M_WGREG
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(C1M_WGREG_C));
+#endif
 
   // ============================================================================================== consumers
 #ifdef C1M_XN

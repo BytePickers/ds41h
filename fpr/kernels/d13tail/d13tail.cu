@@ -31,7 +31,7 @@ struct Args {
   // rowexp descriptor (device; sequences in row order)
   const int* slot; const int* row0; const int* nrows; const long long* start; const long long* replay;
   const long long* cached; const int* counts;  // [0] S, [1] rows (real), [2] window ops
-  int2* ring; const int* ops; const int* dbt; long long dbt_stride; const int* nc; int R; long long scratch;
+  int2* ring; const int* ops; int* dbt; long long dbt_stride; const int* nc; int R; long long scratch;
   long long* pos; long long* own; int* si; int* sl; long long* paged; long long* start_o; int* seq; int* err;
   // phase 4
   int has_seqs; const long long* nb; const bool* valid; int* sl1; int* sl2; long long* cs1; long long* cs2;
@@ -57,42 +57,44 @@ __device__ __forceinline__ int ring_page(const int2* ring, int slot, long long b
   return e.y;
 }
 
-__global__ void __launch_bounds__(1024) k_tail(const Args a) {
-  const int tid = threadIdx.x, nth = blockDim.x;
+__device__ __forceinline__ void tail_pre_phases(const Args& a, int tid, int nth) {
   // ---- phase 1: the in-place inputs reset from the full prep's copies, then the device tokens
   for (int i = tid; i < a.n_rslot; i += nth) a.rslot[i] = a.rbase[i];
   for (int i = tid; i < a.n_sbase; i += nth) a.b_start[i] = a.sbase[i];
   for (int j = tid; j < a.n_tok; j += nth) a.tok[a.dt[j]] = a.next_ids[a.dt[a.dt_stride + j]];
-  // ---- phase 2: k_ring_ops (clears first, then sets)
+  // ---- phase 2: k_ring_ops (clears first: b == -1, then window sets: b >= 0 and dbt sets: b <= -2 -> blk = -(b + 2))
   const int n_ops = a.counts[2];
   for (int i = 0; i < n_ops; ++i) {
-    if (a.ops[3 * i + 1] >= 0) continue;
+    if (a.ops[3 * i + 1] != -1) continue;
     int2* r = a.ring + (size_t)a.ops[3 * i] * RB;
     for (int j = tid; j < RB; j += nth) r[j] = make_int2(-1, -1);
   }
   __syncthreads();
   for (int i = tid; i < n_ops; i += nth) {
     const int b = a.ops[3 * i + 1];
-    if (b >= 0) a.ring[(size_t)a.ops[3 * i] * RB + (b & (RB - 1))] = make_int2(b, a.ops[3 * i + 2]);
-  }
-  __syncthreads();
-  // ---- phase 3: k_expand, one warp per row
-  const int lane = tid & 31, nw = nth >> 5;
-  const int S = a.counts[0], n = a.counts[1];
-  for (int t = tid >> 5; t < a.R; t += nw) {
-    int* si = a.si + (size_t)t * SW;
-    if (t >= n || S == 0) {  // padding row: engine._upload's scratch pattern
-#pragma unroll
-      for (int j = 0; j < 4; ++j) si[4 * lane + j] = (lane == 0 && j == 0) ? (int)a.scratch : -1;
-      if (lane == 0) {
-        a.pos[t] = 0;
-        a.own[t] = a.scratch;
-        a.sl[t] = 1;
-        a.paged[t] = -1;
-        a.seq[t] = -1;
-      }
-      continue;
+    if (b >= 0) {
+      a.ring[(size_t)a.ops[3 * i] * RB + (b & (RB - 1))] = make_int2(b, a.ops[3 * i + 2]);
+    } else if (b <= -2) {
+      const int blk = -(b + 2);
+      a.dbt[(size_t)a.ops[3 * i] * a.dbt_stride + blk] = a.ops[3 * i + 2];
     }
+  }
+}
+
+__device__ __forceinline__ void tail_row_fused(const Args& a, int t, int lane, int S, int n) {
+  int* si = a.si + (size_t)t * SW;
+  long long p, own_v, pg;
+  int sq;
+  if (t >= n || S == 0) {  // padding row: engine._upload's scratch pattern
+    const int4 v = make_int4(lane == 0 ? (int)a.scratch : -1, -1, -1, -1);
+    reinterpret_cast<int4*>(si)[lane] = v;
+    if (lane != 0) return;
+    p = 0;
+    own_v = a.scratch;
+    a.sl[t] = 1;
+    pg = -1;
+    sq = -1;
+  } else {
     int lo_s = 0, hi_s = S - 1;  // the last sequence with row0 <= t
     while (lo_s < hi_s) {
       const int mid = (lo_s + hi_s + 1) >> 1;
@@ -102,51 +104,86 @@ __global__ void __launch_bounds__(1024) k_tail(const Args a) {
     const int slot = a.slot[s], i = t - a.row0[s];
     const long long hs = a.start[s];
     const long long start = hs >= 0 ? hs : (long long)a.nc[slot];
-    const long long p = start + i;
+    p = start + i;
     const long long rs = a.replay[s];
     const long long lo = rs > p - (SW - 1) ? rs : p - (SW - 1);
+    int vals[4];
+    long long prev_blk = -1;
+    int prev_pg = -1;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const long long idx = lo + 4 * lane + j;
       int v = -1;
       if (idx <= p) {
-        const int pg = ring_page(a.ring, slot, idx / WT, a.err);
-        v = pg < 0 ? -1 : pg * WT + (int)(idx % WT);
+        const long long blk = idx / WT;
+        int wpg;
+        if (blk == prev_blk) {
+          wpg = prev_pg;
+        } else {
+          wpg = ring_page(a.ring, slot, blk, a.err);
+          prev_blk = blk;
+          prev_pg = wpg;
+        }
+        v = wpg < 0 ? -1 : wpg * WT + (int)(idx % WT);
       }
-      si[4 * lane + j] = v;
+      vals[j] = v;
     }
-    if (lane == 0) {
-      a.pos[t] = p;
-      const int pg = ring_page(a.ring, slot, p / WT, a.err + 1);
-      a.own[t] = pg < 0 ? -1 : (long long)pg * WT + p % WT;
-      a.sl[t] = (int)(p - lo + 1);
-      a.paged[t] = p < a.cached[s] ? -1 : (long long)a.dbt[(size_t)slot * a.dbt_stride + p / BT] * BT + p % BT;
-      a.seq[t] = s;
-      if (i == 0) a.start_o[s] = start;
-    }
+    reinterpret_cast<int4*>(si)[lane] = make_int4(vals[0], vals[1], vals[2], vals[3]);
+    if (lane != 0) return;
+    const int wpg = ring_page(a.ring, slot, p / WT, a.err + 1);
+    own_v = wpg < 0 ? a.scratch : (long long)wpg * WT + p % WT;
+    a.sl[t] = (int)(p - lo + 1);
+    pg = p < a.cached[s] ? -1 : (long long)a.dbt[(size_t)slot * a.dbt_stride + p / BT] * BT + p % BT;
+    sq = s;
+    if (i == 0) a.start_o[s] = start;
   }
+  // ---- phase 4 (fused into lane 0 of row t: zero extra global round-trips or barrier!)
+  if (own_v < 0) own_v = a.scratch;
+  a.pos[t] = p;
+  a.own[t] = own_v;
+  a.seq[t] = sq;
+  if (a.has_seqs && sq >= 0) {
+    const long long lim = a.nb[sq];
+    if (fdiv(p, 64) >= lim) pg = -1;
+  }
+  a.paged[t] = pg;
+  const bool v = a.valid[t];
+  const long long p1 = p + 1;
+  a.sl1[t] = v ? (int)p1 : 0;
+  a.sl2[t] = v ? (int)fdiv(p1, 2) : 0;
+  const bool ok = v && pg >= 0;
+  a.cs1[t] = ok ? pg : -1;
+  a.cs2[t] = ok ? fdiv(pg, 64) * 32 + fdiv(fmod_(pg, 64), 2) : -1;
+  a.rslot[t] = v ? a.rbase[t] + fmod_(p, 8) : -1;
+}
+
+__global__ void __launch_bounds__(1024) k_tail(const Args a) {
+  const int tid = threadIdx.x, nth = blockDim.x;
+  tail_pre_phases(a, tid, nth);
   __syncthreads();
-  // ---- phase 4: the guard's device half + the indexer's device_tables_d13, one thread per row
-  for (int t = tid; t < a.R; t += nth) {
-    if (a.own[t] < 0) a.own[t] = a.scratch;
-    const long long p = a.pos[t];
-    long long pg = a.paged[t];
-    if (a.has_seqs) {
-      const int sq = a.seq[t];
-      const long long lim = a.nb[sq < 0 ? 0 : sq];
-      if (sq >= 0 && fdiv(p, 64) >= lim) {
-        pg = -1;
-        a.paged[t] = -1;
-      }
-    }
-    const bool v = a.valid[t];
-    const long long p1 = p + 1;
-    a.sl1[t] = v ? (int)p1 : 0;
-    a.sl2[t] = v ? (int)fdiv(p1, 2) : 0;
-    const bool ok = v && pg >= 0;
-    a.cs1[t] = ok ? pg : -1;
-    a.cs2[t] = ok ? fdiv(pg, 64) * 32 + fdiv(fmod_(pg, 64), 2) : -1;
-    a.rslot[t] = v ? a.rslot[t] + fmod_(p, 8) : -1;
+  const int lane = tid & 31, nw = nth >> 5;
+  const int S = a.counts[0], n = a.counts[1];
+  for (int t = tid >> 5; t < a.R; t += nw) {
+    tail_row_fused(a, t, lane, S, n);
+  }
+}
+
+__global__ void __launch_bounds__(1024) k_tail_pre(const Args a) {
+  tail_pre_phases(a, threadIdx.x, blockDim.x);
+}
+
+__global__ void __launch_bounds__(256) k_tail_rows(const Args a) {
+  const int t = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+  if (t >= a.R) return;
+  tail_row_fused(a, t, threadIdx.x & 31, a.counts[0], a.counts[1]);
+}
+
+__host__ inline void launch_tail(const Args& a, cudaStream_t st) {
+  if (a.R <= 64) {
+    k_tail<<<1, 1024, 0, st>>>(a);
+  } else {
+    k_tail_pre<<<1, 1024, 0, st>>>(a);
+    k_tail_rows<<<(a.R + 7) / 8, 256, 0, st>>>(a);
   }
 }
 
@@ -193,17 +230,51 @@ void tail(torch::Tensor rslot, torch::Tensor rbase, torch::Tensor b_start, torch
                P<long long>(tok), P<const long long>(dt), (long long)dt.stride(0), (int)n_tok, P<const long long>(next_ids),
                P<const int>(slot), P<const int>(row0), P<const int>(nrows), P<const long long>(start), P<const long long>(replay),
                P<const long long>(cached), P<const int>(counts),
-               P<int2>(ring), P<const int>(ops), P<const int>(dbt), (long long)dbt.stride(0), P<const int>(nc), (int)R,
+               P<int2>(ring), P<const int>(ops), P<int>(dbt), (long long)dbt.stride(0), P<const int>(nc), (int)R,
                (long long)scratch,
                P<long long>(pos), P<long long>(own), P<int>(si), P<int>(sl), P<long long>(paged), P<long long>(start_o),
                P<int>(seq), P<int>(err),
                has_seqs ? 1 : 0, P<const long long>(nb), P<const bool>(valid), P<int>(sl1), P<int>(sl2), P<long long>(cs1),
                P<long long>(cs2)};
   auto st = c10::cuda::getCurrentCUDAStream(ring.device().index()).stream();
-  dt13::k_tail<<<1, 1024, 0, st>>>(a);
+  dt13::launch_tail(a, st);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace
+
+#include "d13tail_cabi.h"
+
+static int d13tail_core(const FprD13tailArgs* p) {
+  if (!p || !p->rslot || !p->rbase || !p->b_start || !p->sbase || !p->tok || !p->dt || !p->next_ids ||
+      !p->slot || !p->row0 || !p->nrows || !p->start || !p->replay || !p->cached || !p->counts ||
+      !p->ring || !p->ops || !p->dbt || !p->nc || !p->pos || !p->own || !p->si || !p->sl || !p->paged ||
+      !p->start_o || !p->seq || !p->err || !p->nb || !p->valid || !p->sl1 || !p->sl2 || !p->cs1 || !p->cs2)
+    return FPR_E_ARG;
+  if (p->R <= 0) return FPR_OK;
+  dt13::Args a{reinterpret_cast<long long*>(p->rslot), reinterpret_cast<const long long*>(p->rbase), (int)p->n_rslot,
+               reinterpret_cast<int*>(p->b_start), reinterpret_cast<const int*>(p->sbase), (int)p->n_sbase,
+               reinterpret_cast<long long*>(p->tok), reinterpret_cast<const long long*>(p->dt), (long long)p->dt_stride,
+               (int)p->n_tok, reinterpret_cast<const long long*>(p->next_ids),
+               reinterpret_cast<const int*>(p->slot), reinterpret_cast<const int*>(p->row0), reinterpret_cast<const int*>(p->nrows),
+               reinterpret_cast<const long long*>(p->start), reinterpret_cast<const long long*>(p->replay),
+               reinterpret_cast<const long long*>(p->cached), reinterpret_cast<const int*>(p->counts),
+               reinterpret_cast<int2*>(p->ring), reinterpret_cast<const int*>(p->ops),
+               const_cast<int*>(reinterpret_cast<const int*>(p->dbt)), (long long)p->dbt_stride, reinterpret_cast<const int*>(p->nc),
+               (int)p->R, (long long)p->scratch,
+               reinterpret_cast<long long*>(p->pos), reinterpret_cast<long long*>(p->own),
+               reinterpret_cast<int*>(p->si), reinterpret_cast<int*>(p->sl), reinterpret_cast<long long*>(p->paged),
+               reinterpret_cast<long long*>(p->start_o), reinterpret_cast<int*>(p->seq), reinterpret_cast<int*>(p->err),
+               (int)p->has_seqs, reinterpret_cast<const long long*>(p->nb), reinterpret_cast<const bool*>(p->valid),
+               reinterpret_cast<int*>(p->sl1), reinterpret_cast<int*>(p->sl2),
+               reinterpret_cast<long long*>(p->cs1), reinterpret_cast<long long*>(p->cs2)};
+  dt13::launch_tail(a, reinterpret_cast<cudaStream_t>(p->c.stream));
+  return cudaGetLastError() == cudaSuccess ? FPR_OK : FPR_E_CUDA;
+}
+
+static int c_d13tail(const void* a) { return d13tail_core(reinterpret_cast<const FprD13tailArgs*>(a)); }
+static const FprFnEntry k_d13tail_fns[] = {{"d13tail.tail", c_d13tail, nullptr, (int64_t)sizeof(FprD13tailArgs)}};
+static const FprExtTable k_d13tail_table = {FPR_CABI_VERSION, "d13tail", "", 1, k_d13tail_fns};
+extern "C" __attribute__((visibility("default"))) const FprExtTable* fpr_d13tail_table(void) { return &k_d13tail_table; }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("tail", &tail); }

@@ -25,6 +25,9 @@ SMAX = int(os.environ.get("HSDT_C1D_SMAX", "0") or 0)
 
 
 def _lane_c1d_kind(k_max: int) -> str | None:
+    ov = os.environ.get("HSDT_LANE_C1D", "")
+    if ov:
+        return ov
     if k_max == 3:
         return "s8m_nox2"
     if k_max == 5:
@@ -56,7 +59,7 @@ class HSDT(_M.HSDT):
             if dyn_k:
                 lk1 = c1_kmax + 1
                 max_rows = max(self.row_buckets)
-                cand = sorted({1} | {b // lk1 for b in (8, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 240, 256, 288, 320)
+                cand = sorted({1} | {b // lk1 for b in (8, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 240, 256, 288, 320, 384, 512)
                                      if b % lk1 == 0 and b <= max_rows and b // lk1 <= lane_max_d})
                 lane_sb = tuple(cand)
                 lane_tail = max(max_tail_rows, max(lane_sb) * lk1)

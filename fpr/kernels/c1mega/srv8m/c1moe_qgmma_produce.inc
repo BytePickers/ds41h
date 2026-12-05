@@ -50,22 +50,33 @@
         return (uint32_t)s;
       };
       int g2n = 0;
-      auto g2_stage = [&](int j) {
+      auto g2_stage_nofence = [&](int j) {
         const int e = S.xid[j];
-        asm volatile("fence.proxy.async.global;" ::: "memory");
         const uint32_t s = hslot(2, j, ncols * 288 + ncols * 18 + 4608), b = sbase(s), fb = su32(&S.full[s]);
         bulk(b, a.w2 + ((size_t)e * D + col0) * 288, ncols * 288, fb, pol);
         bulk(b + L_G2_S, a.s2 + ((size_t)e * D + col0) * 18, ncols * 18, fb, pol);
         bulk_nc(b + L_G2_H, reinterpret_cast<const uint8_t*>(a.himg) + (size_t)j * 4608, 4608, fb);
         ++it;
       };
+      auto ld_rlx_u = [](const unsigned* p) -> unsigned {
+        unsigned v;
+        asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+        return v;
+      };
       auto g2_ready = [&]() {
-        while (g2n < nexp && (int)(ld_acq(a.cnt + C_H + g2n) - SH_NU * ncall) >= 0) g2_stage(g2n++);
+        int n_rdy = 0;
+        while (g2n + n_rdy < nexp && (int)(ld_rlx_u(a.cnt + C_H + g2n + n_rdy) - SH_NU * ncall) >= 0) ++n_rdy;
+        if (n_rdy > 0) {
+          asm volatile("fence.acq_rel.gpu;" ::: "memory");
+          asm volatile("fence.proxy.async.global;" ::: "memory");
+          for (int k = 0; k < n_rdy; ++k) g2_stage_nofence(g2n++);
+        }
       };
       if (c < X2T_NGRAB && nrt > 0) {
         const int x2r_k = X2T_TAILK < nrt ? X2T_TAILK : nrt - 1;
         const int nrd = nrt - x2r_k;
-        int q_st = (c >= X2T_TAIL0 && c - X2T_TAIL0 < x2r_k) ? nrd + (c - X2T_TAIL0) : -1;
+        constexpr int X2T_BSPAN = 128 - X2T_TAIL0;
+        int st_off = (c >= X2T_TAIL0 && c < 128) ? (c - X2T_TAIL0) : x2r_k;
         bool dyn = true;
         for (;;) {
           int q = -1;
@@ -77,9 +88,9 @@
             }
           }
           if (!dyn) {
-            if (q_st < 0) break;
-            q = q_st;
-            q_st = -1;
+            if (st_off >= x2r_k) break;
+            q = nrd + st_off;
+            st_off += X2T_BSPAN;
           }
           constexpr int XP = X2Y_B + 4;
           unsigned xpv[XP];
@@ -101,25 +112,36 @@
           for (int k = 0; k < XP; ++k)
             if (xk == k && xpj + k < nexp && (int)(xpv[k] - SH_NU * ncall) >= 0) ++xk;
           if (xk > X2Y_B) {
-            asm volatile("fence.acq_rel.gpu;" ::: "memory");
-            for (int k = 0; k < xk - X2Y_B; ++k) g2_stage(g2n++);
+            const int np = (xk - X2Y_B) & ~1;   // stage even pairs so wg0 (even j) & wg1 (odd j) overlap with 0 cbar stall!
+            if (np > 0) {
+              asm volatile("fence.acq_rel.gpu;" ::: "memory");
+              asm volatile("fence.proxy.async.global;" ::: "memory");
+              for (int k = 0; k < np; ++k) g2_stage_nofence(g2n++);
+            }
           }
         }
       }
       g2_ready();
       spin_ge(a.cnt + C_SH, SH_NU * ncall);
       asm volatile("fence.proxy.async.global;" ::: "memory");
-      for (int ti = 0; ti < nt; ++ti) {   // Shared GEMM2 FP8 overlapped with routed tail
-        const uint32_t s = hslot(5, ti, 16 * IR + 32 + NR * IR * 2 + SH_NU * NRM * 4), b = sbase(s), fb = su32(&S.full[s]);
+      for (int ti = 0; ti < nt; ++ti) {   // Shared GEMM2 FP8 overlapped with routed tail (hsh+hmax staged ONCE into imgp[0..10368] on ti==0!)
+        const unsigned hbytes = (ti == 0) ? (unsigned)(NR * IR * 2 + SH_NU * NRM * 4) : 0u;
+        const uint32_t s = hslot(5, ti, 16 * IR + 32 + hbytes), b = sbase(s), fb = su32(&S.full[s]);
         bulk(b, a.sw2 + (size_t)(col0 + 16 * ti) * IR, 16 * IR, fb, pol);
         bulk(b + L_S2_S, a.sw2_s + (size_t)((col0 + 16 * ti) / 32) * 32, 32, fb, pol);
-        bulk_nc(b + L_S2_HS, a.hsh, NR * IR * 2, fb);
-        bulk_nc(b + L_S2_HM, a.hmax, SH_NU * NRM * 4, fb);
+        if (ti == 0) {
+          bulk_nc(su32(imgp), a.hsh, NR * IR * 2, fb);
+          bulk_nc(su32(imgp) + NR * IR * 2, a.hmax, SH_NU * NRM * 4, fb);
+        }
         ++it;
       }
-      for (; g2n < nexp; ++g2n) {
+      while (g2n < nexp) {
         spin_ge(a.cnt + C_H + g2n, SH_NU * ncall);
-        g2_stage(g2n);
+        int n_rdy = 1;
+        while (g2n + n_rdy < nexp && (int)(ld_rlx_u(a.cnt + C_H + g2n + n_rdy) - SH_NU * ncall) >= 0) ++n_rdy;
+        if (n_rdy > 1) asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+        for (int k = 0; k < n_rdy; ++k) g2_stage_nofence(g2n++);
       }
       hslot(3, 0, 0u);   // END
       ++it;

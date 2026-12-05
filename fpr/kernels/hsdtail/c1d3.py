@@ -25,9 +25,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.environ.get("C1D3_BUILD", os.path.join(HERE, "build"))
 KINDS3 = {
     "s8m_nox2": (os.path.join(HERE, "c1d_s8m3_nox2.cu"), ()),
+    "s8m_r11_k3": (os.path.join(HERE, "c1d_s8m3_r11_k3.cu"), ()),
     "s8m_nox2_k5": (os.path.join(HERE, "c1d_s8m3_nox2_k5.cu"), ()),
     "s8m_nox2_k7": (os.path.join(HERE, "c1d_s8m3_nox2_k7.cu"), ()),
-    "s8m_qgmma_k7": (os.path.join(HERE, "c1d_s8m3_qgmma_k7.cu"), ()),
+    "s8m_r11_k7": (os.path.join(HERE, "c1d_s8m3_r11_k7.cu"), ()),
 }
 for k_, v_ in KINDS3.items():
     _C.KINDS.setdefault(k_, v_)
@@ -58,7 +59,7 @@ class DrafterC1M(_C.DrafterC1M):
         fc = list(self.X.fixed_config())
         assert fc[0] in (-1, 3) and fc[1] in (-1, 0), f"c1d3 {kind}: fixed_config {fc} (want amode 3, bf16 bits 0)"
         lam = int(getattr(self.X, "lamport", lambda: 1 if getattr(self.X, "rtl", lambda: False)() else 0)())
-        assert lam & ~1 == 0, f"c1d3 {kind}: lamport bits {lam}: only C1M_RTL (1) is handled for the drafter"
+        assert lam & ~17 == 0, f"c1d3 {kind}: lamport bits {lam}: only C1M_RTL (1) | C1M_CML (16) handled for the drafter"
         log(f"c1d3 ({kind}): fixed_config {fc}, lamport {lam}, counters {int(self.X.cnt_n())}, stg {int(self.X.stg_bytes())} B")
 
     def _buffers(self):
@@ -79,6 +80,9 @@ class DrafterC1M(_C.DrafterC1M):
                 B["qakv"] = z(2 * M, 1792, dt=bf)
                 if lam & 1:   # C1M_RTL: logits polled against 0x7fc0dead
                     B["scr"][4].view(torch.int32).fill_(0x7fc0dead)
+                if lam & 16:  # C1M_CML: apart / aml polled against 0x7fc0beef
+                    B["fscr"][2].view(torch.int32).fill_(0x7fc0beef)
+                    B["fscr"][3].view(torch.int32).fill_(0x7fc0beef)
             torch.cuda.synchronize(dev)
 
     def packs(self, owner, dranks):

@@ -9,11 +9,28 @@ DraftHead   base_r = hd_all @ W_r^T for the DSpark query rows: 'bf16' (= product
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
 
 E4M3_MAX = 448.0
+HSD_QUANT_CUDA = os.environ.get("HSD_QUANT_CUDA", "1") == "1"
+_C1X_MOD = None
+
+
+def _c1x():
+    global _C1X_MOD
+    if _C1X_MOD is None:
+        from torch.utils.cpp_extension import load
+        phys = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        bd = os.path.join(phys, "engine/build/eng_comm_c1")
+        os.makedirs(bd, exist_ok=True)
+        _C1X_MOD = load(name="eng_comm_c1", sources=[os.path.join(phys, "kernels/sp_layer/comm_c1.cu")],
+                        build_directory=bd, verbose=False,
+                        extra_cuda_cflags=["-O3", "-std=c++17", "-gencode=arch=compute_90a,code=sm_90a"])
+    return _C1X_MOD
 
 
 @triton.jit
@@ -33,6 +50,9 @@ def quant_rows(x: torch.Tensor, q: torch.Tensor | None = None, s: torch.Tensor |
     M, N = x.shape
     q = torch.empty(M, N, dtype=torch.float8_e4m3fn, device=x.device) if q is None else q
     s = torch.empty(M, dtype=torch.float32, device=x.device) if s is None else s
+    if HSD_QUANT_CUDA and x.dtype == torch.bfloat16 and x.is_contiguous() and q.is_contiguous() and N % 8 == 0:
+        _c1x().quant_rows(x, q, s)
+        return q, s
     _rowq_kernel[(M,)](x, q, s, N, BLOCK=triton.next_power_of_2(N), num_warps=8)
     return q, s
 
@@ -43,7 +63,14 @@ class VerifyHead:
         self.out = torch.empty(max_rows, self.w.shape[0], dtype=torch.bfloat16, device=self.w.device)
 
     def __call__(self, h: torch.Tensor) -> torch.Tensor:
-        o = self.out[: h.shape[0]]
+        M = h.shape[0]
+        o = self.out[:M]
+        # R11: cuBLAS BF16 VerifyHead hits a 609 TFLOP/s cliff at T=2048 (1128us) vs 682 TFLOP/s at T=1024 (504us -> -120us/step, bit-exact)
+        if M > 1024 and M % 1024 == 0:
+            wt = self.w.t()
+            for s in range(0, M, 1024):
+                torch.mm(h[s:s + 1024], wt, out=o[s:s + 1024])
+            return o
         torch.mm(h, self.w.t(), out=o)
         return o
 
