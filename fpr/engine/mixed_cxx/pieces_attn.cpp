@@ -344,14 +344,16 @@ int pa_act8_mm(int rank, int dev, cudaStream_t stream, const void* x_ptr, int64_
     const fpr_dg_fast::ShapeKey sk{fpr_dg_fast::kGemm, m, y_n, kp, y_ld, ma};
     auto& reg = fpr_dg_fast::reg();
     const fpr_dg_fast::Template* tpl = reg.find_waitfree(sk);
-    if (!tpl) {
-      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-      if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
-        std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
-        tpl = reg.build_under_dg_lock(sk, w, ws, g_pfa8_dg_gemm, g_pfa8_dg_einsum, g_pfa8_dg_get_sms, g_pfa8_dg_set_sms);
+    if (fpr_dg_fast::build_allowed_tls()) {
+      if (!tpl) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+          std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+          reg.build_under_dg_lock(sk, w, ws, g_pfa8_dg_gemm, g_pfa8_dg_einsum, g_pfa8_dg_get_sms, g_pfa8_dg_set_sms);
+        }
       }
-    }
-    if (reg.try_launch(tpl, dev, stream, rk.xq_ptr, rk.xs_ptr, w.data_ptr(), ws.data_ptr(), y_ptr)) {
+      // Fall through during startup warmup so DeepGEMM's per-device RuntimeCache is also warmed for oddball M.
+    } else if (reg.try_launch(tpl, dev, stream, rk.xq_ptr, rk.xs_ptr, w.data_ptr(), ws.data_ptr(), y_ptr)) {
       return FPR_OK;
     }
   }
@@ -407,14 +409,16 @@ int pa_act8_woa(int rank, int dev, cudaStream_t stream, const void* o_ptr, const
     const fpr_dg_fast::ShapeKey sk{fpr_dg_fast::kEinsum, m, 1024, 4096, z_ld, ta};
     auto& reg = fpr_dg_fast::reg();
     const fpr_dg_fast::Template* tpl = reg.find_waitfree(sk);
-    if (!tpl) {
-      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-      if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
-        std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
-        tpl = reg.build_under_dg_lock(sk, w, ws, g_pfa8_dg_gemm, g_pfa8_dg_einsum, g_pfa8_dg_get_sms, g_pfa8_dg_set_sms);
+    if (fpr_dg_fast::build_allowed_tls()) {
+      if (!tpl) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+          std::lock_guard<std::mutex> lk(g_pfa8_dg_mu);
+          reg.build_under_dg_lock(sk, w, ws, g_pfa8_dg_gemm, g_pfa8_dg_einsum, g_pfa8_dg_get_sms, g_pfa8_dg_set_sms);
+        }
       }
-    }
-    if (reg.try_launch(tpl, dev, stream, rk.oq_ptr, rk.osc_ptr, w.data_ptr(), ws.data_ptr(), z_ptr)) {
+      // Fall through during startup warmup so DeepGEMM's per-device RuntimeCache is also warmed for oddball M.
+    } else if (reg.try_launch(tpl, dev, stream, rk.oq_ptr, rk.osc_ptr, w.data_ptr(), ws.data_ptr(), z_ptr)) {
       return FPR_OK;
     }
   }
@@ -1917,6 +1921,7 @@ void attn_enable_pfa8(bool on) { g_pfa8_on = on; }
 
 void attn_warm_pfa8(int rank, int device, int layer, std::vector<int64_t> ms_gemm, std::vector<int64_t> ms_woa,
                     at::Tensor cos_sin) {
+  fpr_dg_fast::BuildScope dg_build_scope;
   TORCH_CHECK(rank >= 0 && rank < AW_ && layer >= 0 && layer < 64 && g_pfa8_r[rank].ready,
               "pieces_attn: pfa8 warm not initialized");
   const PfAct8Layer& L = g_pfa8[rank][layer];

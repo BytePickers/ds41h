@@ -145,6 +145,18 @@ inline bool enabled() {
   return on && api().ok;
 }
 
+// Build templates ONLY during single-threaded startup warmup (never lazily during live 4-GPU collectives,
+// where switching to cap_dev and syncing a capture stream can deadlock against high-priority comm.wait).
+inline bool& build_allowed_tls() {
+  thread_local bool v = false;
+  return v;
+}
+struct BuildScope {
+  bool prev;
+  BuildScope() : prev(build_allowed_tls()) { build_allowed_tls() = true; }
+  ~BuildScope() { build_allowed_tls() = prev; }
+};
+
 inline uint64_t hash_key(const ShapeKey& k) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&](uint64_t x) { h ^= x; h *= 1099511628211ull; };

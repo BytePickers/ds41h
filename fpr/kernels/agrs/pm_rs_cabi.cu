@@ -30,7 +30,7 @@ void agrs_lt_mm(at::Tensor& y, const at::Tensor& a, const at::Tensor& w, const c
 void agrs_dg_init_ops();
 void agrs_dg_set_lock(int64_t lock_fn, int64_t unlock_fn);
 bool agrs_dg_fp8_mm(at::Tensor& y, const at::Tensor& xq, const at::Tensor& xs, const at::Tensor& wq,
-                    const at::Tensor& ws, int dev, cudaStream_t stream);
+                    const at::Tensor& ws, int dev, cudaStream_t stream, bool allow_build = false);
 
 #pragma push_macro("PYBIND11_MODULE")
 #undef PYBIND11_MODULE
@@ -667,12 +667,12 @@ void py_warm_sh_fp8(int64_t T, torch::Tensor w13_q, torch::Tensor w13_s, torch::
   auto xs13_raw = torch::ones({kp13 / 128, T}, opt_f32);
   auto xs13 = xs13_raw.transpose(0, 1);  // strides {1, T} MN-major
   auto y13 = torch::empty({T, n13}, opt_bf);
-  TORCH_CHECK(agrs_dg_fp8_mm(y13, xq13, xs13, w13_q, w13_s, dev, stream), "warm_sh_fp8 sh13 failed");
+  TORCH_CHECK(agrs_dg_fp8_mm(y13, xq13, xs13, w13_q, w13_s, dev, stream, true), "warm_sh_fp8 sh13 failed");
   auto xq2 = torch::zeros({T, kp2}, opt_f8);
   auto xs2_raw = torch::ones({kp2 / 128, T}, opt_f32);
   auto xs2 = xs2_raw.transpose(0, 1);
   auto y2 = torch::empty({T, n2}, opt_bf);
-  TORCH_CHECK(agrs_dg_fp8_mm(y2, xq2, xs2, w2_q, w2_s, dev, stream), "warm_sh_fp8 sh2 failed");
+  TORCH_CHECK(agrs_dg_fp8_mm(y2, xq2, xs2, w2_q, w2_s, dev, stream, true), "warm_sh_fp8 sh2 failed");
 }
 }  // namespace
 

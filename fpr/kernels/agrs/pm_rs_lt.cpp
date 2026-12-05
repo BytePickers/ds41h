@@ -73,20 +73,22 @@ void agrs_dg_init_ops() {
 
 // R6: DeepGEMM FP8 1D2D GEMM for shared expert inside pm_core (thread-safe across 4 rank threads)
 bool agrs_dg_fp8_mm(at::Tensor& y, const at::Tensor& xq, const at::Tensor& xs, const at::Tensor& wq,
-                    const at::Tensor& ws, int dev, cudaStream_t stream) {
+                    const at::Tensor& ws, int dev, cudaStream_t stream, bool allow_build) {
   if (!g_dg_ready || dev < 0 || dev >= 32) return false;
   if (fpr_dg_fast::enabled() && xq.dim() == 2 && wq.dim() == 2 && y.dim() == 2 && xs.dim() == 2 && xs.stride(0) == 1) {
     const fpr_dg_fast::ShapeKey sk{fpr_dg_fast::kGemm, xq.size(0), wq.size(0), xq.size(1), y.stride(0), xs.stride(1)};
     auto& reg = fpr_dg_fast::reg();
     const fpr_dg_fast::Template* tpl = reg.find_waitfree(sk);
-    if (!tpl) {
-      cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-      if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
-        DgLockGuard lk;
-        tpl = reg.build_under_dg_lock(sk, wq, ws, g_dg_gemm, nullptr, g_dg_get_sms, g_dg_set_sms);
+    if (allow_build) {
+      if (!tpl) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+          DgLockGuard lk;
+          reg.build_under_dg_lock(sk, wq, ws, g_dg_gemm, nullptr, g_dg_get_sms, g_dg_set_sms);
+        }
       }
-    }
-    if (reg.try_launch(tpl, dev, stream, xq.data_ptr(), xs.data_ptr(), wq.data_ptr(), ws.data_ptr(), y.data_ptr())) {
+      // Fall through during startup warmup so DeepGEMM's per-device RuntimeCache is also warmed for oddball M.
+    } else if (reg.try_launch(tpl, dev, stream, xq.data_ptr(), xs.data_ptr(), wq.data_ptr(), ws.data_ptr(), y.data_ptr())) {
       return true;
     }
   }
